@@ -1,0 +1,118 @@
+diff --git a/serve/handler.py b/serve/handler.py
+index ab56df8d..b2f53cb1 100644
+--- a/serve/handler.py
++++ b/serve/handler.py
+@@ -637,6 +637,31 @@ def make_handler(target: Service | Router):
+                         shown._save_totals()
+                     self._json(200, {"status": "reset", "previous": str(prev) if prev else None})
+                     return
++                if path == "/v1/reasoning":
++                    svc = router.shown()
++                    if req.get("reset") is True:
++                        svc.override_effort = None
++                        svc.override_budget = None
++                    else:
++                        if "effort" in req:
++                            eff = req.get("effort")
++                            if eff is not None and not isinstance(eff, str):
++                                raise ValueError("effort: a string or null")
++                            svc.override_effort = eff.strip().lower() if isinstance(eff, str) and eff.strip() else None
++                        if "budget" in req:
++                            bud = req.get("budget")
++                            if bud is not None and (isinstance(bud, bool) or not isinstance(bud, int) or bud < 0):
++                                raise ValueError("budget: a non-negative integer or null")
++                            svc.override_budget = bud
++                    print(f"[server] reasoning override: effort={svc.override_effort!r} budget={svc.override_budget!r}",
++                          flush=True)
++                    self._json(200, {
++                        "override_effort": svc.override_effort,
++                        "override_budget": svc.override_budget,
++                        "default_effort": svc.reasoning_effort,
++                        "default_budget": svc.reasoning_budget_tokens,
++                    })
++                    return
+                 if path == "/v1/answer_now":
+                     rid = req.get("request_id")
+                     if rid is not None and not isinstance(rid, str):
+diff --git a/serve/service.py b/serve/service.py
+index 5858db8a..d9fd466d 100644
+--- a/serve/service.py
++++ b/serve/service.py
+@@ -186,6 +186,8 @@ class Service:
+         self.reasoning_budget_tokens = 0                 # default thinking budget (0: none)
+         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
+         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
++        self.override_effort: str | None = None          # runtime override via POST /v1/reasoning (forces effort over client)
++        self.override_budget: int | None = None          # runtime override via POST /v1/reasoning (forces budget in tokens)
+         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
+         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
+         self.stop_ids = {t for s in self.dialect.stop_texts for t in tokenizer.encode(s, parse_special=True)}
+@@ -249,6 +251,10 @@ class Service:
+         """The request's thinking budget in tokens, or None (0 or less: none); ValueError for a non-integer.
+         Several fields: reasoning_budget_tokens, thinking_budget_tokens, llama.cpp's reasoning_budget (-1: no cap;
+         0 also turns thinking off, see frontend.llama_budget), then Anthropic's thinking.budget_tokens."""
++        if use_default and self.override_budget is not None:
++            return self.override_budget if self.override_budget > 0 else None
++        if use_default and self.reasoning_budget_tokens and self.reasoning_budget_tokens > 0:
++            return self.reasoning_budget_tokens
+         req = req if isinstance(req, dict) else {}
+         value = req.get("reasoning_budget_tokens")
+         if value is None:                               # llama.cpp's name for the same budget
+@@ -1176,6 +1182,9 @@ class Service:
+     def thinking_kwargs(self, kwargs: dict) -> dict:
+         """The request's template kwargs, with the server's default effort when it names no effort and no thinking
+         switch (a request's budget already named a level); `minimal` is thinking off for a template without that level."""
++        if self.override_effort is not None:
++            base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
++            return self.minimal_off({**base, **effort_kwargs(self.override_effort)})
+         kwargs = self.minimal_off(kwargs)
+         if self.reasoning_effort is None or "reasoning_effort" in kwargs or "enable_thinking" in kwargs:
+             return kwargs
+@@ -1273,12 +1282,19 @@ class Service:
+             ctx = getattr(self.engine, "known_ctx", 0)
+             if ctx <= 0:
+                 raise EngineStarting("the engine is starting (a minute or two); try again shortly")
++        thinking = kwargs.get("enable_thinking", True) is not False
+         unset = max_new is None or max_new <= 0
++        active_budget = self.override_budget if self.override_budget is not None else self.reasoning_budget_tokens
+         if unset:
+             max_new = ctx - CTX_SLACK
++        elif thinking and active_budget and active_budget > 0:
++            # Server's manual/override reasoning budget takes priority over small client max_tokens (e.g. Claude's 4096).
++            need = active_budget + (2048 if self.override_budget is not None else 4096)
++            if max_new < need:
++                max_new = min(need, ctx - CTX_SLACK) if ctx > CTX_SLACK else need
+         prompt = PromptText(self.tok, text + tail, plain, tail, clip=unset or self.fit_max_tokens)
+         prompt.max_new = max_new
+-        return prompt, kwargs.get("enable_thinking", True) is not False, max_new
++        return prompt, thinking, max_new
+ 
+     def _check_images(self, messages, images) -> None:
+         """Refuse, before rendering, a request whose images cannot reach the prompt."""
+@@ -1697,6 +1713,13 @@ class Service:
+                             budget = self.answer_budget(budget_req, max_new, budget)
+                             budget_ready = True
+                         cap = max_new - n
++                        if self.fit_max_tokens and isinstance(prompt, list):
++                            _ctx = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
++                            if _ctx > 0:
++                                _room = max(1, _ctx - len(prompt) - CTX_SLACK)
++                                if cap > _room:
++                                    cap = _room
++                                    max_new = n + cap
+                         may_think = parser.state == "reasoning" or (
+                             self.dialect.thinks_in_blocks and parser.state == "between" and thought == 0 and not answered)
+                         capped = bool(budget) and may_think and budget - thought < cap
+@@ -1727,7 +1750,11 @@ class Service:
+                                     # the engine checked this pass's cap, which a thinking budget may have lowered:
+                                     # the whole cap must fit before a token goes out, as an id prompt's does
+                                     ctx = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+-                                    if not ids.clip and ctx > 0 and ids.n + CTX_SLACK + max_new > ctx:
++                                    if ids.clip and ctx > 0:
++                                        room = max(1, ctx - ids.n - CTX_SLACK)
++                                        if max_new > room:
++                                            max_new = room
++                                    elif not ids.clip and ctx > 0 and ids.n + CTX_SLACK + max_new > ctx:
+                                         raise overflow_error(ids.n, max_new, ctx)
+                                     if ids.max_new and ids.max_new < cap:
+                                         max_new = min(max_new, n_pass0 + ids.max_new)
