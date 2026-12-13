@@ -69,6 +69,8 @@ if ($cycleMode) {
         elseif ($k -eq "--pause" -and ($j + 1) -lt $forwardArgs.Count) { $cycleParams["PauseSeconds"] = [int]$forwardArgs[++$j] }
         elseif ($k -eq "--prompt" -and ($j + 1) -lt $forwardArgs.Count) { $cycleParams["Prompt"] = $forwardArgs[++$j] }
         elseif ($k -eq "--prompt-file" -and ($j + 1) -lt $forwardArgs.Count) { $cycleParams["PromptFile"] = $forwardArgs[++$j] }
+        elseif ($k -eq "--repomap-tokens" -and ($j + 1) -lt $forwardArgs.Count) { $cycleParams["RepoMapTokens"] = [int]$forwardArgs[++$j] }
+        elseif ($k -eq "--no-repomap") { $cycleParams["NoRepoMap"] = $true }
     }
     & $cycleScript @cycleParams
     exit $LASTEXITCODE

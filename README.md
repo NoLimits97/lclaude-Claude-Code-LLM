@@ -1,315 +1,217 @@
-# `lclaude` — облегчённая обвязка Claude Code для локальных LLM и автономных циклов (`--cycle`)
+🇬🇧 **English** | [🇷🇺 Русский](README.ru.md)
 
-![Монохромный интерфейс lclaude в режиме --cycle](assets/lclaude-monochrome.png)
+# `lclaude` — Lightweight Claude Code Wrapper for Local LLMs & Autonomous Cycles (`--cycle`)
+
+![lclaude monochrome UI in --cycle mode](assets/lclaude-monochrome.png)
 
 > [!IMPORTANT]
-> **Проверенный стенд и ограничения тестирования**
-> Надстройка разрабатывалась и тестировалась **исключительно** в следующей связке:
-> - **Движок:** `Basalt-Ada` (Ada `sm_89`, с локальным патчем эндпоинта `POST /v1/reasoning` и приоритетом серверного `--reasoning-budget-tokens`).
-> - **Модель:** `Qwen4-35B-A3B` (`unsloth/Qwen4-35B-A3B-GGUF`, квантизация **`UD-IQ3_XXS`**, перепакованная в `.basalt` + драфтер `DFlash2`, KV-кэш `k8v4`).
-> - **Окружение:** Windows 11, RTX 4070 Laptop 8 ГБ VRAM, 16 ГБ RAM, Claude Code CLI `v2.1.316–v2.1.341`.
+> **Tested Stack & Scope**
+> This toolkit was built and tested **exclusively** on the following setup:
+> - **Inference Engine:** `Basalt-Ada` (Ada `sm_89`, with the included local patch for `POST /v1/reasoning` and server-side `--reasoning-budget-tokens` priority).
+> - **Model:** `Qwen4-35B-A3B` (`unsloth/Qwen4-35B-A3B-GGUF`, **`UD-IQ3_XXS`** repacked to `.basalt` + `DFlash2` speculative drafter, KV cache `k8v4`).
+> - **Environment:** Windows 11, RTX 4070 Laptop 8 GB VRAM, 16 GB RAM, Claude Code CLI `v2.1.316–v2.1.341`.
 >
-> **Другие модели и другие движки инференса (`llama.cpp`, `Strata`, `LM Studio`, `Ollama`, `vLLM` и т. д.) НЕ тестировались.** Базовый профиль `lclaude` и таймер в `--cycle` в теории должны работать с любым сервером, поддерживающим Anthropic `/v1/messages`, но на практике это не проверялось. Контроль остатка контекста (`GET /slots`) и живое снижение ризонинга (`POST /v1/reasoning`) работают только с пропатченным `Basalt-Ada`.
+> **Other models and inference servers (`llama.cpp`, `Strata`, `LM Studio`, `Ollama`, `vLLM`, etc.) have NOT been tested.** In theory, the base `lclaude` profile, RepoMap, and timer-based `--cycle` should work with any server exposing Anthropic `/v1/messages`, while live context checks (`GET /slots`) and live reasoning throttling (`POST /v1/reasoning`) require patched `Basalt-Ada`.
 
 ---
 
-## Быстрая установка (Windows)
+## What's New in `v1.1.0`
 
-### Требования
-- Установленный **Claude Code CLI** (`claude` в `PATH` или `%USERPROFILE%\.local\bin\claude.exe`)
-- **Python 3.10+** (только стандартная библиотека, без `pip install`)
-- Локальный сервер модели (проверено на `Basalt-Ada` + `Qwen4-35B-A3B UD-IQ3_XXS`)
+- **Automatic Aider RepoMap on `SessionStart`:** every autonomous cycle automatically builds a compact signature map (files, classes, methods ranked by Personalized PageRank, default `1 400` tokens) and injects it into `SessionStart` right below `memory.md`.
+  - Adapted from **[Aider](https://github.com/Aider-AI/aider)** (`aider/repomap.py` + 31 Tree-sitter `.scm` tag queries, Apache-2.0 — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+  - **Dual-mode engine:** uses full **Tree-sitter + Personalized PageRank** when optional dependencies (`src/repomap/requirements-repomap.txt`) or an existing `aider-chat` uv environment are present, and automatically falls back to a **zero-dependency Python stdlib** signature mapper otherwise.
+  - SQLite tag caches are stored in `%TEMP%\lclaude_repomap_cache` — zero clutter inside target repositories.
+  - Configurable via `--repomap-tokens N` (default `1400`) or disabled via `--no-repomap`.
+- **Automatic Project Initialization:**
+  - If `memory.md` is missing in the project folder, `lclaude --cycle` creates a clean compact starter `memory.md` automatically.
+  - If `SPEC.md` exists and no `cycle_prompt.txt` / `--prompt` is given, `lclaude --cycle` automatically selects the staged cycle prompt (explicitly instructing the model not to re-read the already-injected `memory.md`).
+- **Measured Impact on Real Codebases:** on a 60-file (~14k LOC) Python project (`TG_Dowloader_bot`, `/find` feature benchmark), Aider RepoMap generated the signature map in **`0.65 s`** and cut code exploration calls (`Read`/`Glob`/`Grep`) by **−52%** (`29 → 14`, `Grep: 7 → 0`), assistant turns by **−25%**, and `Edit` retries by **−34%**.
 
-### Установка из ZIP-релиза
-1. Скачайте `lclaude-cycle-v1.0.zip` со страницы **[Releases](https://github.com/NoLimits97/lclaude-Claude-Code-LLM-/releases)** и распакуйте в любую папку.
-2. Запустите **`install.bat`** (двойным кликом или из терминала).
-3. Подтвердите URL сервера (`http://127.0.0.1:8080`), имя модели (`qwen4-35b-a3b`), монохромную тему (`NO_COLOR=1`) и при желании путь к `.bat` запуска вашего сервера.
-4. Откройте новое окно терминала и запускайте **`lclaude`** или **`lclaude --cycle`**.
+---
 
-> Установщик **не изменяет** ваш существующий `%USERPROFILE%\.claude\settings.json`. Для удаления достаточно запустить **`uninstall.bat`**.
+## Quick Install (Windows)
 
-### Опциональный патч для `Basalt-Ada` (живое переключение ризонинга `POST /v1/reasoning`)
-Чтобы хук `--cycle` умел мгновенно снижать ризонинг до `low / 2000` токенов перед записью `memory.md` без перезапуска модели, примените патч в корне репозитория `Basalt-Ada`:
+### Requirements
+- Installed **Claude Code CLI** (`claude` in `PATH` or `%USERPROFILE%\.local\bin\claude.exe`)
+- **Python 3.10+** (stdlib only for core install; optional packages below unlock full Tree-sitter + PageRank RepoMap)
+- Local LLM server (verified with `Basalt-Ada` + `Qwen4-35B-A3B UD-IQ3_XXS`)
+
+### Install from Release ZIP
+1. Download `lclaude-cycle-v1.1.zip` from **[Releases](https://github.com/NoLimits97/lclaude-Claude-Code-LLM-/releases)** and extract it anywhere.
+2. Run **`install.bat`** (double-click or from terminal).
+3. Confirm your server URL (`http://127.0.0.1:8080`), model alias (`qwen4-35b-a3b`), monochrome theme (`NO_COLOR=1`), and optional server `.bat` path.
+4. Open a new terminal window and run **`lclaude`** or **`lclaude --cycle`**.
+
+> The installer **never modifies** your existing `%USERPROFILE%\.claude\settings.json`. To remove everything cleanly, run **`uninstall.bat`**.
+
+### Optional: Enable Full Tree-sitter + PageRank RepoMap
+Out of the box, `lclaude --cycle` uses the built-in zero-dependency stdlib RepoMap fallback (or automatically picks up `aider-chat` if installed via `uv tool`). To enable the full vendored Aider Tree-sitter + PageRank engine in an isolated venv:
+```powershell
+uv venv "%USERPROFILE%\.claude\lclaude_repomap\.venv"
+uv pip install --python "%USERPROFILE%\.claude\lclaude_repomap\.venv\Scripts\python.exe" -r "%USERPROFILE%\.claude\lclaude_repomap\requirements-repomap.txt"
+```
+*(Or use plain `python -m venv` + `pip install -r` into the same `.venv` path — `lclaude_cycle.ps1` detects it automatically.)*
+
+### Optional `Basalt-Ada` Patch (Live Reasoning Cap `POST /v1/reasoning`)
+To let the `--cycle` hook dynamically cap reasoning to `low / 2000` tokens right before saving `memory.md` without restarting the server, apply the patch in your `Basalt-Ada` repo root:
 ```powershell
 git apply patches\basalt-ada-reasoning.patch
 ```
 
-### Содержимое архива
+### Package Layout
 ```text
 lclaude-cycle/
-├── install.bat / install.py   # Интерактивный установщик (добавляет ~/.local/bin в PATH)
-├── uninstall.bat              # Удаление файлов lclaude без правки settings.json
-├── src/                       # lclaude.cmd, lclaude.ps1, lclaude_cycle.ps1, cycle_hook.py, cycle_system_prompt.md
-├── examples/                  # Готовые шаблоны SPEC.example.md и cycle_prompt.example.txt
-├── patches/                   # Патч basalt-ada-reasoning.patch (POST /v1/reasoning + приоритет budget)
-├── assets/                    # Скриншоты для README
-├── README.md                  # Полная документация
-└── LICENSE                    # MIT
+├── install.bat / install.py          # Interactive Windows installer (adds ~/.local/bin to PATH)
+├── uninstall.bat                     # Clean uninstall without touching ~/.claude/settings.json
+├── src/
+│   ├── lclaude.cmd / lclaude.ps1     # Profile launcher & CLI wrapper
+│   ├── lclaude_cycle.ps1             # Autonomous multi-cycle orchestrator (auto-init + RepoMap)
+│   ├── cycle_hook.py                 # SessionStart / PostToolUse / Stop hooks
+│   ├── cycle_system_prompt.md        # System prompt appended in --cycle mode
+│   └── repomap/                      # Vendored Aider RepoMap (Apache-2.0) + stdlib fallback
+│       ├── aider_repomap.py          # Adapted from Aider (Tree-sitter + PageRank)
+│       ├── repomap_runner.py         # Dual-mode CLI runner (external %TEMP% cache)
+│       ├── requirements-repomap.txt  # Optional Tree-sitter/PageRank deps
+│       └── queries/                  # 31 Tree-sitter .scm tag query files
+├── examples/                         # SPEC.example.md and cycle_prompt.example.txt
+├── patches/                          # basalt-ada-reasoning.patch
+├── assets/                           # Screenshots
+├── README.md                         # English documentation
+├── README.ru.md                      # Russian documentation
+├── THIRD_PARTY_NOTICES.md            # Apache-2.0 attribution for Aider RepoMap
+└── LICENSE                           # MIT
 ```
 
 ---
 
-## 1. Зачем нужна эта надстройка
+## 1. Why `lclaude` Exists
 
-Стандартный **Claude Code CLI** спроектирован под облачные модели с контекстом 200k–1M и быстрым серверным классификатором. При подключении к локальной модели (например, `Qwen4-35B-A3B` через `Basalt-Ada`, `llama.cpp` или `LM Studio`) возникают четыре системные проблемы:
+Standard **Claude Code CLI** is engineered for cloud models with 200k–1M context windows and fast server-side safety classifiers. Connecting it directly to a local LLM hits four structural bottlenecks:
 
-1. **Тяжёлый старт (~13k токенов):** стандартный `claude` отправляет 14+ встроенных инструментов (`Agent`, `Workflow`, `ToolSearch`, `Skill` и т. д., `~36.7 КБ` JSON-схем), что съедает треть локального контекста ещё до первого вопроса.
-2. **Сломанный `auto mode`:** фоновый классификатор безопасности шлёт скрытые запросы на тот же локальный сервер, выбивает KV-кэш (на `slots=1`) и при малейшем отклонении формата блокирует действия агента.
-3. **Неработающий автокомпакт на локальном контексте:** для неизвестных моделей Claude Code считает окно равным `200k–1M`, а флаг `--autocompact` не опускается ниже `100k`. На окнах `45k–64k` контекст переполняется раньше, чем сработает сжатие.
-4. **Деградация на длинных задачах:** после 40–60 минут работы в одной сессии локальная 35B-модель начинает терять фокус и повторять ошибки — ей гораздо полезнее сбросить контекст и продолжить с чистой выжимкой состояния.
+1. **Heavy startup (~13k tokens):** default `claude` ships 14+ built-in tool schemas (`Agent`, `Workflow`, `ToolSearch`, `Skill`, etc., `~36.7 KB`), burning a huge chunk of local context before turn 1.
+2. **Broken `auto mode`:** the background safety classifier sends hidden requests to the same local server, evicting the KV cache (`slots=1`) and blocking tool calls on minor format deviations.
+3. **Broken auto-compact on local windows:** for unknown models, Claude Code assumes 200k–1M context and `--autocompact` won't trigger below 100k, overflowing 45k–64k local windows.
+4. **Long-session drift:** after 40–60 minutes in one session, a local 35B model loses focus and repeats mistakes — restarting with a clean context + concise `memory.md` + fresh RepoMap works far better.
 
-**`lclaude`** решает эти проблемы поверх официального `claude.exe` **без модификации самого бинарника** — только через документированные флаги, профили настроек и хуки.
+**`lclaude`** fixes all four **without patching `claude.exe`** — purely via documented CLI flags, isolated profile settings, and hooks.
 
 ---
 
-## 2. Чем `lclaude` отличается от обычного `claude`
+## 2. `lclaude` vs Standard `claude`
 
-| Параметр | Обычный `claude` | `lclaude` (профиль `[2] -l`) | `lclaude` (профиль `[3]` конструктор) |
+| Parameter | Standard `claude` | `lclaude` (`[2] -l`) | `lclaude` (`[3]` customizer) |
 |---|---|---|---|
-| **Базовый системный промпт** | Стандартный (~6.9 КБ) | Не тронут (~6.8 КБ) | Не тронут |
-| **Встроенные инструменты** | 14+ (вкл. `Agent`, `Workflow`, `ToolSearch`, `Skill`, `ScheduleWakeup`) | **6 базовых:** `Bash, Read, Edit, Write, Glob, Grep` | Базовые 6 + выбор при старте (`MCP`, `ScheduleWakeup`, `Skill`, `ToolSearch`) |
-| **Размер схем инструментов** | ~36.7 КБ (~12.9k токенов старта) | ~12 КБ (~5.5k токенов старта, **−57%**) | Зависит от выбранных опций |
-| **Режим разрешений** | `auto mode` (фоновый классификатор) | **`acceptEdits`** + `Bash(*)` в allow-листе (без классификатора) | `acceptEdits` + `Bash(*)` |
-| **MCP-серверы** | Включены все | Выключены (`enableAllProjectMcpServers: false`) | Включаются по выбору `[1]` |
-| **Глобальный `~/.claude/settings.json`** | Используется | Изолирован (`--setting-sources project,local`) | Изолирован |
-| **Оформление** | Цветное | Монохромное (`NO_COLOR=1`) | Монохромное (`NO_COLOR=1`) |
-| **Профиль `[1] -n`** | — | Запускает полностью стандартный `claude` без ограничений | — |
+| **Base system prompt** | Default (~6.9 KB) | Untouched (~6.8 KB) | Untouched |
+| **Built-in tools** | 14+ (`Agent`, `Workflow`, `ToolSearch`, `Skill`, ...) | **6 core tools:** `Bash, Read, Edit, Write, Glob, Grep` | Core 6 + optional (`MCP`, `ScheduleWakeup`, `Skill`, `ToolSearch`) |
+| **Tool schema overhead** | ~36.7 KB (~12.9k startup tokens) | ~12 KB (~5.5k startup tokens, **−57%**) | Depends on selection |
+| **Permissions** | `auto mode` (background classifier) | **`acceptEdits`** + `Bash(*)` allow-list (no classifier) | `acceptEdits` + `Bash(*)` |
+| **MCP servers** | All enabled | Disabled (`enableAllProjectMcpServers: false`) | Optional `[1]` |
+| **Global `~/.claude/settings.json`** | Used | Isolated (`--setting-sources project,local`) | Isolated |
+| **Theme** | Colored | Monochrome (`NO_COLOR=1`) | Monochrome (`NO_COLOR=1`) |
 
 ---
 
-## 3. Как работает автономный режим `lclaude --cycle`
+## 3. How Autonomous `lclaude --cycle` Works
 
-Режим `--cycle` запускает цепочку **живых видимых окон** Claude Code с чистым контекстом на каждом шаге. Единственная память между циклами — файл **`memory.md`** в корне проекта.
+`--cycle` runs a chain of **live visible Claude Code windows**, each starting with a fresh context. State flows between cycles via **`memory.md`** (auto-created if absent) plus a freshly generated **Aider RepoMap** on every `SessionStart`.
 
 ```mermaid
 flowchart TD
-    A["Старт цикла N (lclaude --cycle)"] --> B["SessionStart хук:<br/>сброс /v1/reasoning,<br/>очистка старого STAGE_DONE,<br/>подстановка memory.md"]
-    B --> C["Работа агента<br/>(живое окно Claude Code)"]
-    C --> D{"PostToolUse хук<br/>проверяет условия"}
-    D -->|"Обычный шаг"| C
-    D -->|"В memory.md записан<br/>STATUS: STAGE_DONE"| G["Создать .cycle_done<br/>+ заблокировать инструменты"]
-    D -->|"В memory.md записан<br/>STATUS: ALL_DONE"| H["Создать .all_done + .cycle_done"]
-    D -->|"Остаток контекста <= 24k (GET /slots)<br/>ИЛИ до конца таймера <= 8 мин"| E["POST /v1/reasoning<br/>effort=low, budget=2000"]
-    E --> F["Команда модели:<br/>записать итог в memory.md<br/>и завершить ответ"]
+    A["Cycle N Start (lclaude --cycle)"] --> B["SessionStart hook:<br/>reset /v1/reasoning,<br/>auto-init memory.md,<br/>build Aider RepoMap (~1s),<br/>inject memory.md + RepoMap"]
+    B --> C["Agent works<br/>(live Claude Code window)"]
+    C --> D{"PostToolUse hook<br/>checks triggers"}
+    D -->|"Normal step"| C
+    D -->|"memory.md contains<br/>STATUS: STAGE_DONE"| G["Create .cycle_done<br/>+ block further tools"]
+    D -->|"memory.md contains<br/>STATUS: ALL_DONE"| H["Create .all_done + .cycle_done"]
+    D -->|"Context left <= 24k (GET /slots)<br/>OR timer left <= 8 min"| E["POST /v1/reasoning<br/>effort=low, budget=2000"]
+    E --> F["Instruct model:<br/>save concise summary to memory.md<br/>and finish immediately"]
     F --> G
-    G --> I["Закрыть окно -> git commit checkpoint<br/>-> пауза 8 сек -> Цикл N+1"]
-    H --> J["Закрыть окно -> git commit all_done<br/>-> завершить автоцикл"]
+    G --> I["Close window -> git commit checkpoint<br/>-> pause 8s -> Cycle N+1"]
+    H --> J["Close window -> git commit all_done<br/>-> stop autonomous loop"]
     I --> A
 ```
 
-### Ключевые особенности механики
-- **Нулевое загрязнение проекта:** хуки `SessionStart`, `PostToolUse` и `Stop` подключаются через временный `cycle.settings.json` в `%TEMP%`, не трогая `.claude/settings.json` проекта.
-- **Универсальный системный промпт цикла:** файл `cycle_system_prompt.md` подмешивается через `--append-system-prompt-file` **только** в режиме `--cycle` (обычный `lclaude` его не получает).
-- **Живое снижение ризонинга без перезапуска модели:** когда до конца таймера остаётся `<= 8 мин` или до конца контекста `<= 24k` токенов, хук отправляет `POST /v1/reasoning {"effort": "low", "budget": 2000}` — KV-кэш остаётся горячим, а финальная запись `memory.md` проходит за секунды.
-- **Антизависание и страховки:** если сервер простаивает без вызовов инструментов дольше `IdleTimeoutMin` (по умолчанию 10 мин) или сработал жёсткий таймаут (`Minutes + 2`), окно закрывается и стартует следующий цикл.
-- **Автокоммиты в Git:** после каждого штатно завершённого цикла, если папка является git-репозиторием, автоматически создаётся чекпоинт-коммит (`lclaude cycle N: checkpoint`).
-
-### Совместимость с бэкендами (теоретическая — проверен только `Basalt-Ada`)
-
-| Бэкенд | Статус проверки | Обычный `lclaude` | `--cycle` по таймеру | Контроль остатка контекста (`GET /slots`) | Живой сброс ризонинга (`POST /v1/reasoning`) |
-|---|---|---|---|---|---|
-| **Basalt-Ada** (с патчем) + `Qwen4-35B-A3B UD-IQ3_XXS` | **Проверено на практике** | Да | Да | Да (точные токены KV-слота) | Да (`low / 2000`) |
-| **llama.cpp / Strata / LM Studio / Ollama и др.** | **Не тестировалось** | Предположительно да (при поддержке `/v1/messages`) | Предположительно да | Нет (ошибки игнорируются) | Нет (только текстовая инструкция хука) |
+### Key Mechanics
+- **Zero repo pollution:** hooks (`SessionStart`, `PostToolUse`, `Stop`) are wired via a temporary `cycle.settings.json` in `%TEMP%`, and RepoMap SQLite caches live in `%TEMP%\lclaude_repomap_cache`.
+- **Auto-initialization:** if `memory.md` does not exist, a compact starter template is created automatically; if `SPEC.md` exists without `cycle_prompt.txt`, a staged execution prompt is auto-selected.
+- **Live reasoning throttle:** when `<= 8 min` or `<= 24k` context tokens remain, the hook calls `POST /v1/reasoning {"effort": "low", "budget": 2000}` — keeping the KV cache hot while wrapping up `memory.md` in seconds.
+- **Stall protection & Git checkpoints:** restarts stalled windows after `IdleTimeoutMin` (default 10 min) and creates clean `lclaude cycle N: checkpoint` / `all_done` git commits if inside a git repo.
 
 ---
 
-## 4. Справочник команд
+## 4. Command Reference
 
-### Обычный запуск
+### Interactive Launch
 ```powershell
-lclaude            # Интерактивное меню: [1] обычный, [2] локальный, [3] конструктор
-lclaude -n         # Сразу обычный Claude (цветной, глобальный конфиг)
-lclaude -l         # Сразу локальный Qwen4 (6 инструментов, acceptEdits, MCP выкл.)
-lclaude -lm        # Сразу локальный Qwen4 + проектные MCP
+lclaude            # Profile menu: [1] normal, [2] local, [3] customizer
+lclaude -n         # Standard Claude Code (colored, global config)
+lclaude -l         # Local profile (6 core tools, acceptEdits, MCP off)
+lclaude -lm        # Local profile + project MCP servers
 ```
 
-### Автономный цикл (`--cycle`)
+### Autonomous Cycle (`--cycle`)
 ```powershell
-# Интерактивный запуск в текущей папке (сам найдёт cycle_prompt.txt, если он есть)
+# Interactive start in current directory (auto-detects cycle_prompt.txt or SPEC.md)
 lclaude --cycle
 
-# Запуск флагами без вопросов
-lclaude --cycle -l --minutes 25 --max-cycles 6 --ctx-left 24000 --prompt-file cycle_prompt.txt
+# Non-interactive staged build with RepoMap (default 1400 tokens)
+lclaude --cycle -l --minutes 25 --max-cycles 6 --ctx-left 24000
 
-# Однострочная задача без файла промпта
-lclaude --cycle -lm --minutes 45 --max-cycles 5 --prompt "Рефакторинг модуля X по SPEC.md"
+# Custom RepoMap token budget or disable RepoMap
+lclaude --cycle -l --minutes 30 --repomap-tokens 2000 --prompt-file cycle_prompt.txt
+lclaude --cycle -l --minutes 25 --no-repomap --prompt "Refactor module X per SPEC.md"
 ```
 
-| Флаг `--cycle` | По умолчанию | Назначение |
+| `--cycle` Flag | Default | Purpose |
 |---|---|---|
-| `-l` / `-lm` | запрос в меню | Профиль без MCP или с проектным MCP |
-| `--minutes N` | `60` | Лимит времени на 1 цикл (сворачивание начнётся за `warn-before` мин) |
-| `--warn-before N` | `8` | За сколько минут до конца снизить ризонинг и попросить записать `memory.md` |
-| `--ctx-left N` | `24000` | Порог остатка контекста (токенов) для мягкого сворачивания |
-| `--max-cycles N` | `10` | Максимум циклов (`0` = бесконечно до `STATUS: ALL_DONE`) |
-| `--pause N` | `8` | Пауза в секундах между циклами |
-| `--prompt "..."` | — | Текст задачи напрямую |
-| `--prompt-file path` | автопоиск `cycle_prompt.txt` | Путь к файлу с инструкцией цикла |
+| `-l` / `-lm` | prompted | Local profile without or with project MCP |
+| `--minutes N` | `60` | Time limit per cycle (wrap-up starts `warn-before` min early) |
+| `--warn-before N` | `8` | Minutes before end to throttle reasoning and save `memory.md` |
+| `--ctx-left N` | `24000` | Remaining KV context threshold (tokens) for graceful wrap-up |
+| `--max-cycles N` | `10` | Maximum cycles (`0` = unlimited until `STATUS: ALL_DONE`) |
+| `--pause N` | `8` | Pause in seconds between cycles |
+| `--repomap-tokens N` | `1400` | Target token budget for Aider RepoMap (`0` disables) |
+| `--no-repomap` | off | Disable RepoMap generation |
+| `--prompt "..."` | — | Direct task prompt |
+| `--prompt-file path` | auto `cycle_prompt.txt` / `SPEC.md` | Path to prompt file |
 
 ---
 
-## 5. Как писать ТЗ (`SPEC.md`) и промпты (`cycle_prompt.txt`) под локального агента
+## 5. Benchmarks & Real-World Results
 
-Качество работы локальной 35B-модели в `--cycle` на **80% зависит от структуры ТЗ**. Облачная Opus/Sonnet может додумать расплывчатую задачу; локальная модель работает на порядок лучше, когда ей даны чёткие рамки и объективная проверка.
+**Hardware:** Laptop **RTX 4070 (8 GB VRAM, Ada `sm_89`)**, Intel Core i7-12700H, 16 GB RAM, Windows 11.  
+**Stack:** `Basalt-Ada` + `Qwen4-35B-A3B UD-IQ3_XXS` + `DFlash2`, KV cache `k8v4`.
 
-### 5 золотых правил
+### Benchmark 1 — Large Existing Codebase (`TG_Dowloader_bot`, 60 Python files, ~14k LOC): Adding `/find` Feature
+Identical prompt, exact pre-feature snapshot (`406 passed` baseline tests), strict zero-leak isolation.
 
-1. **Один этап = один цикл (10–25 минут работы).**
-   Разбивай большую задачу на 3–7 независимых этапов. Каждый этап должен завершаться осязаемым результатом (модуль + тесты), а не «сделай половину всего сразу».
-2. **Явно укажи окружение в шапке `SPEC.md`.**
-   Всегда прописывай точный путь к Python/venv, компилятору, тест-раннеру и список разрешённых/запрещённых библиотек. Иначе агент тратит 2–3 минуты каждого цикла на поиски `python` или пытается ставить пакеты через `pip`.
-3. **У каждого этапа должен быть автоматический критерий приёмки.**
-   «Написать код» — плохо. «Написать модуль + не менее 10 тестов `unittest` + добиться 100% pass вместе с тестами прошлых этапов» — отлично. Агент сам ловит и чинит 90% своих багов, когда видит красный тест.
-4. **Чёткие границы («что НЕ трогать»).**
-   Если работаешь в живом проекте, отдельным пунктом укажи запрещённые файлы/папки.
-5. **Всегда закладывай `--max-cycles` с запасом `+1..2`.**
-   Если в ТЗ 5 этапов, ставь `--max-cycles 7`: если какой-то этап упрётся в таймер на 90% готовности, следующий цикл спокойно заберёт хвост за 2–3 минуты, и задача всё равно дойдёт до `STATUS: ALL_DONE`.
-
----
-
-### Готовый шаблон `SPEC.md` (поэтапная разработка)
-
-```markdown
-# ТЗ: <Название проекта> (<N> этапов, 1 этап = 1 цикл)
-
-## Среда и ограничения
-- **Интерпретатор / сборка:** `<точный путь, напр. .venv/Scripts/python.exe>`
-- **Команда тестов:** `<точный путь> -m unittest discover -s tests -v`
-- **Зависимости:** только стандартная библиотека (или перечисли установленные пакеты).
-- **Границы:** не изменять файлы вне `<папка>`, не трогать `<критичный_файл>`.
-- **Правило циклов:** за 1 цикл выполняй ровно ОДИН следующий незавершённый этап из `memory.md`.
-  После 100% прохождения тестов обнови `memory.md` и добавь отдельной строкой:
-  - `STATUS: STAGE_DONE` — после этапов 1..N-1;
-  - `STATUS: ALL_DONE` — после финального этапа N.
-
----
-
-## Этап 1 — <Ядро / модель данных> (`core.py`, `tests/test_stage1.py`)
-1. Что конкретно реализовать (классы, сигнатуры методов, формат данных, граничные случаи).
-2. Какие ошибки/исключения должны выбрасываться.
-3. Написать не менее 10 unit-тестов и прогнать их до 100% pass.
-4. Записать итог в `memory.md` + `STATUS: STAGE_DONE`.
-
-## Этап 2 — <Бизнес-логика / API> (`service.py`, `tests/test_stage2.py`)
-...
-3. Прогнать ВСЕ тесты (Этап 1 + Этап 2) до 100% pass.
-4. Обновить `memory.md` + `STATUS: STAGE_DONE`.
-
-## Этап N — <Интеграция, E2E и документация> (`cli.py`, `tests/test_e2e.py`, `README.md`)
-1. Сквозной E2E-тест на реальных сценариях.
-2. Убрать временные/мусорные файлы, написать краткий `README.md`.
-3. Финальный прогон всех тестов — 100% pass.
-4. Записать финальный отчёт в `memory.md` + `STATUS: ALL_DONE`.
-```
-
----
-
-### Готовые шаблоны `cycle_prompt.txt` (3 типовых сценария)
-
-#### Сценарий A — Поэтапная разработка по `SPEC.md` (рекомендуемый)
-```text
-Прочитай SPEC.md и memory.md (если существует). Определи следующий незавершённый этап из ТЗ. Выполни СТРОГО ЭТОТ ОДИН ЭТАП полностью, напиши и прогони все тесты (включая предыдущие этапы), добейся 100% pass. Затем обнови memory.md и добавь отдельной строкой STATUS: STAGE_DONE (или STATUS: ALL_DONE после финального этапа) и сразу заверши ответ.
-```
-
-#### Сценарий B — Длинная оптимизация / исследование без фиксированных этапов
-```text
-Ты в автономном цикле оптимизации. Прочитай CLAUDE.md и memory.md. Продолжай работу с пункта «Куда двигаться дальше»: бери следующую гипотезу, вноси правки только в разрешённую директорию, обязательно проверяй сборкой/бенчмарком и фиксируй замеры (было/стало) в memory.md. Не ставь STATUS: STAGE_DONE досрочно — работай до сигнала хука по времени или контексту. Если все перспективные кандидаты проверены — запиши итог в memory.md и добавь STATUS: ALL_DONE.
-```
-
-#### Сценарий C — Массовый багфиксинг / закрытие списка задач (`TODO.md`)
-```text
-Прочитай TODO.md и memory.md. Бери задачи строго по порядку сверху вниз: воспроизведи проблему тестом, исправь, проверь регрессию по всему проекту, отметь пункт выполненным в TODO.md. После каждых 2–3 закрытых задач (или по сигналу хука) обнови memory.md и поставь STATUS: STAGE_DONE. Когда все пункты TODO.md закрыты и тесты зелёные — добавь STATUS: ALL_DONE.
-```
-
----
-
-## 6. Как должен выглядеть хороший `memory.md`
-
-`memory.md` — это **оперативная передача эстафеты**, а не подробный лог всех попыток. Идеальный размер — **30–70 строк (4–9 КБ)**.
-
-### Пример правильной структуры
-```markdown
-# Проект X — память циклов
-
-Тесты: `.venv/Scripts/python.exe -m unittest discover -s tests -v` (сейчас 68/68 OK).
-
-## Что сделано
-- **Этап 1 (ЗАВЕРШЁН):** `models.py` (`Task`, `ValidationError`), `db.py` (`KanbanDB`, SQLite + FK, `export_json`/`import_json`). Тесты: `tests/test_stage1.py` (37/37).
-- **Этап 2 (ЗАВЕРШЁН):** `tracker.py` (`KanbanTracker` с `RLock`, таймер, поиск, `get_stats`). Тесты: `tests/test_stage2.py` (31/31).
-
-## На чём остановился
-- **Этап 3 (в процессе, ~85%):** написан `server.py` (REST + SSE) и `tests/test_stage3.py` (42 теста). Осталось починить падение `test_sse_disconnect` (строка 214) и прогнать полную регрессию.
-
-## Важные нюансы (грабли, на которые не наступать)
-- Теги в БД возвращаются отсортированными (`ORDER BY name`).
-- Для подпроцессов на Windows передавать `PYTHONIOENCODING=utf-8`.
-
-## Куда двигаться дальше
-1. Починить `test_sse_disconnect` в `tests/test_stage3.py`.
-2. Прогнать все тесты Этапов 1–3 до 100% pass.
-3. Обновить `memory.md` и поставить `STATUS: STAGE_DONE`.
-```
-
-> [!TIP]
-> Раздел **«Важные нюансы»** — главный секрет стабильности: модель сама записывает туда найденные особенности среды/проекта и в следующих циклах не тратит время на те же грабли.
-
----
-
-## 7. Реальные референс-кейсы из практики
-
-### Кейс 1 — Поэтапная разработка с нуля (`KanbanLite`)
-- **Задача:** 5 этапов (SQLite-ядро → трекер времени и аналитика → HTTP REST + SSE → однофайловый Web UI → CLI + E2E-тесты + README).
-- **Параметры:** `Qwen4-35B-A3B UD-IQ3_XXS`, `ctx=165000`, `kv=k8v4`, `effort=low`, `budget=2300`, `lclaude --cycle -l --minutes 25 --max-cycles 6`.
-- **Фактический результат:**
-  - **6 циклов за 1ч 16м** полностью автономно, `118` запросов, `0` ошибок/переполнений.
-  - Циклы 1, 2, 5, 6 закрылись досрочно по `STATUS: STAGE_DONE` / `STATUS: ALL_DONE` (9–16 мин на этап).
-  - На **Цикле 3** (19.5 мин) вживую сработал таймер за 8 мин до конца → `POST /v1/reasoning` переключил сервер в `low / 2000` → агент аккуратно сохранил состояние в `memory.md` → **Цикл 4** подхватил хвост Этапа 3 и закрыл его за **2.5 минуты**.
-  - Итог: **~4 300 строк кода и тестов**, независимый прогон **`137/137 tests OK`**, итоговый `memory.md` — 44 строки.
-
-### Кейс 2 — Длительная оптимизация существующего проекта (`HollowKnightVitaPatchSteam`)
-- **Задача:** поиск и внедрение оптимизаций C-плагина под PS Vita с жёстким запретом менять файлы вне `new_files\` и с подключённым MCP-сервером сборки (`vita-build`).
-- **Параметры:** `lclaude --cycle -lm --minutes 60`, без `STATUS: STAGE_DONE` (работа по таймеру и контексту).
-- **Почему сработало:** жёстко прописанные границы в `CLAUDE.md` + явный список MCP-инструментов сборки (`compile_check`, `build_plugin`, `find_symbol`) не давали агенту галлюцинировать API и ломать рабочий проект.
-
----
-
-## 8. Типичные ошибки (антипаттерны)
-
-| Плохо (приводит к сбоям или кругам) | Хорошо (работает стабильно) |
-|---|---|
-| «Сделай таск-трекер с веб-интерфейсом и тестами» (всё в один этап) | Разбить на 4–5 этапов в `SPEC.md` с точными именами файлов и тестами на каждый |
-| Не указать путь к Python / сборщику | В первой строке `SPEC.md` дать точные команды запуска и проверки |
-| Поставить `--max-cycles 5` на 5 этапов | Поставить `--max-cycles 7` (запас на случай доделки хвоста после таймера) |
-| Использовать `auto mode` на локальной модели | Оставить дефолтный `acceptEdits` + allow-лист в `lclaude` |
-| Разрешать агенту дописывать `memory.md` в конец как дневник | Требовать перезаписывать краткую выжимку (30–70 строк) с текущим состоянием |
-| Ставить `effort=high` + `budget=15000` для рутинного кодинга по чёткому ТЗ | Для чёткого ТЗ оптимально `effort=low`, `budget=2300–4000` (в 2–3 раза быстрее и меньше риск уйти в бесконечные рассуждения) |
-
----
-
-## 9. Рекомендуемые пресеты параметров
-
-| Тип задачи | Контекст сервера | `effort` / `budget` | `--minutes` | `--ctx-left` |
-|---|---|---|---|---|
-| **Кодинг по чёткому поэтапному `SPEC.md`** | `65k–165k` | `low` / `2300–4000` | `25–35` | `20000–24000` |
-| **Сложный дебаг / реверс / архитектура** | `65k–100k` | `medium` / `8000–12000` | `45–60` | `20000–24000` |
-| **Маленький контекст (45k, экономия VRAM)** | `45k` | `low` / `2500` | `20–30` | `15000` |
-
----
-
-## 10. Замеры скорости на тестовом железе
-
-**Стенд:** ноутбук **RTX 4070 Laptop (8 ГБ VRAM, Ada `sm_89`)**, Intel Core i7-12700H, 16 ГБ RAM, Windows 11.  
-**Связка:** `Basalt-Ada` + `Qwen4-35B-A3B UD-IQ3_XXS` + спекулятивный драфтер `DFlash2` (`--spec 8`), KV-кэш `k8v4`, профиль резидентных экспертов (`.prof`).
-
-| Сценарий | Контекст | Скорость генерации (`decode`) | Примечание |
+| Metric | Baseline `lclaude` (`v1.0`, `low / 2300`) | `lclaude v1.1` (`RepoMap`, `high / 5000`) | Delta |
 |---|---|---|---|
-| **Кодинг в `lclaude --cycle` (крупные ответы ≥ 500 tok, 51 запрос)** | `165k` | **40.9 tok/s** (медиана), **44.1** (p90), до **51.4 tok/s** | После первых 1–2 прогонов, когда прогрет `.prof` (`hit=75–85%`, `DFlash2 acc=63–92%`) |
-| **Фаза размышлений (`thinking`) и короткие шаги (все 111 запросов)** | `165k` | **32–38 tok/s** (медиана **36.4 tok/s**) | На рассуждениях acceptance у `DFlash2` ниже (`~42–55%`), поэтому чуть медленнее, чем на самом коде |
-| **Живой интерактивный чат** | `100k` | **41–45 tok/s** | Прогретый кэш экспертов (`hit=85.6–88.5%`, `ssd=6–7%`) |
-| **Чистый тест кодогенерации (без драфтера vs с `DFlash2`)** | `45k` | `25.1 → 28.2 tok/s` без `DFlash2` / **`41.0 → 53.8 tok/s`** с `DFlash2` | Прирост **+91%** без потери точности (`VRAM 7.1–7.3 GiB`) |
-| **Чтение промпта (`prefill`)** | `32k–165k` | **580–1 270 tok/s** (165k) / **1 700–2 070 tok/s** (32k–45k) | Повторные ходы внутри сессии идут из KV-кэша (`~29k` кэшированных токенов за **1–2.5 сек**) |
-| **Холодная загрузка модели** | `165k` | **~4.8–5.4 сек** | `cuda0 ≈ 6.5 GiB`, `ram ≈ 0.7–1.7 GiB` |
+| **RepoMap generation** | — | **`0.65 s`** (`60 files → ~1 357 tok`) | `+0.05%` overhead |
+| **Code exploration (`Read + Glob + Grep`)** | `29` (`Read=22, Grep=7`) | **`14`** (`Read=14, Grep=0`) | **−52% (2.1× fewer)** |
+| **`Grep` calls** | `7` | **`0`** | **−100%** |
+| **Assistant turns** | `165` | **`124`** | **−25%** |
+| **`Edit` calls** | `32` | **`21`** | **−34%** |
+| **Output tokens** | `128 236` | **`122 486`** | **−4.5%** |
+| **Thinking characters (`<think>`)** | `81 992` | `109 867` | `+34%` (due to `high / 5000`) |
+| **Session wall-clock time** | `22m 40s` | **`22m 40s`** (`~29–34.5 t/s` avg in `server.log`) | Same wall time despite 2× higher thinking budget |
+| **Independent `pytest -q`** | `439 passed` (+32) | **`432 passed in 15.09s`** (+26, 0 regressions) | **100% pass** |
 
-> [!NOTE]
-> В первые 1–2 запроса после запуска (пока заполняется кэш резидентных экспертов) скорость обычно на `5–10 tok/s` ниже. После прогрева на генерации кода стабильно держится в коридоре **40–50 tok/s**, а на фазе размышлений — чуть ниже (**32–38 tok/s**).
+### Benchmark 2 — Greenfield 5-Stage Project (`KanbanLite`: SQLite + Tracker + REST/SSE + Web UI + CLI/E2E)
+Identical 5-stage `SPEC.md`; in `v1.1` the folder started with **only `SPEC.md`** (`memory.md` and cycle prompt auto-initialized).
 
+| Stage | Baseline `lclaude` (`v1.0`, `low / 2300`) | `lclaude v1.1` (`RepoMap + auto-init`, `high / 2600`) | Notes |
+|---|---|---|---|
+| **Stage 1** (`models.py`, `db.py`, tests) | `16.1 min` (Cycle 1) | **`14.7 min`** (Cycle 1) | **−9%** |
+| **Stage 2** (`tracker.py`, tests) | `9.4 min` (Cycle 2) | **`9.4 min`** (Cycle 2, RepoMap `1.15 s`) | Equal |
+| **Stage 3** (`server.py` REST + SSE, tests) | `22.0 min` (**2 cycles**: `19.5 + 2.5`) | **`14.9 min`** (**1 cycle**, RepoMap `1.01 s`) | **−32%**, saved an entire cycle |
+| **Stage 4** (`static/index.html`, tests) | `13.0 min` (877 lines) | `18.9 min` (**1 137 lines**, RepoMap `0.87 s`) | Larger UI |
+| **Stage 5** (`cli.py`, E2E, `README.md`) | `15.1 min` (in-memory timer) | `23.3 min` (**+SQLite persistent timer**, RepoMap `0.86 s`) | Cross-process CLI timer persisted in SQLite `meta` table |
+| **Total** | `1h 16m 14s` (**6 cycles**, ~4 300 LOC, 137 tests OK) | `1h 21m 49s` (**5 cycles**, **~5 000 LOC**, 101 tests OK, 0 warnings) | **−1 cycle**, **+8.3% LOC/min** (`61.1` vs `56.4`) |
+
+---
+
+## 6. Credits & License
+
+- `lclaude-cycle` is released under the **MIT License** ([LICENSE](LICENSE)).
+- The repository map engine (`src/repomap/aider_repomap.py` and `src/repomap/queries/tree-sitter-language-pack/*.scm`) is adapted from **[Aider](https://github.com/Aider-AI/aider)** under the **Apache License 2.0**. Full attribution and modification summary are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

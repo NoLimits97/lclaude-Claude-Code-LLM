@@ -187,9 +187,28 @@ def main() -> int:
         json.dumps(local_mcp_settings, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
 
-    # 3. Copy runtime files
+    # 3. Copy runtime files + vendored RepoMap (Aider-based, Apache-2.0)
     shutil.copy2(SRC_DIR / "cycle_hook.py", claude_dir / "cycle_hook.py")
     shutil.copy2(SRC_DIR / "cycle_system_prompt.md", claude_dir / "cycle_system_prompt.md")
+    repomap_src = SRC_DIR / "repomap"
+    repomap_dst = claude_dir / "lclaude_repomap"
+    if repomap_src.is_dir():
+        if repomap_dst.exists():
+            # Preserve optional .venv if user already installed Tree-sitter deps there
+            for item in repomap_dst.iterdir():
+                if item.name == ".venv":
+                    continue
+                if item.is_dir():
+                    shutil.rmtree(item)
+                else:
+                    item.unlink()
+        repomap_dst.mkdir(parents=True, exist_ok=True)
+        for item in repomap_src.iterdir():
+            dst_item = repomap_dst / item.name
+            if item.is_dir():
+                shutil.copytree(item, dst_item, dirs_exist_ok=True)
+            else:
+                shutil.copy2(item, dst_item)
     write_utf8_bom(SRC_DIR / "lclaude.ps1", bin_dir / "lclaude.ps1")
     write_utf8_bom(SRC_DIR / "lclaude_cycle.ps1", bin_dir / "lclaude_cycle.ps1")
     write_crlf_ascii(SRC_DIR / "lclaude.cmd", bin_dir / "lclaude.cmd")
@@ -202,6 +221,7 @@ def main() -> int:
     print("============================================================")
     print(f" Команды установлены в: {bin_dir}")
     print(f" Профили и хуки в:      {claude_dir}")
+    print(f" Aider RepoMap в:       {claude_dir / 'lclaude_repomap'}")
     print(f" Сервер / модель:       {base_url} / {model}")
     print(f" Монохром (NO_COLOR):   {'ВКЛ' if monochrome else 'ВЫКЛ'}")
     if mcp_names:
@@ -209,10 +229,14 @@ def main() -> int:
     if path_added:
         print(f" Добавлено в PATH:      {bin_dir} (откройте новое окно терминала)")
     print()
+    print(" Опционально — полный Tree-sitter + PageRank для RepoMap (иначе работает встроенный stdlib-режим):")
+    print(f"   uv venv \"{claude_dir / 'lclaude_repomap' / '.venv'}\"")
+    print(f"   uv pip install --python \"{claude_dir / 'lclaude_repomap' / '.venv' / 'Scripts' / 'python.exe'}\" -r \"{claude_dir / 'lclaude_repomap' / 'requirements-repomap.txt'}\"")
+    print()
     print(" Команды (в любом новом окне терминала):")
     print("   lclaude          — выбор профиля ([1] обычный / [2] локальный / [3] конструктор)")
     print("   lclaude -l       — сразу локальный профиль (6 инструментов, acceptEdits, MCP выкл.)")
-    print("   lclaude --cycle  — автономный многоцикловый режим в текущей папке")
+    print("   lclaude --cycle  — автономный многоцикловый режим в текущей папке (с RepoMap и авто-init)")
     print("============================================================")
     return 0
 

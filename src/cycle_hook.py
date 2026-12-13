@@ -1,23 +1,21 @@
 #!/usr/bin/env python3
 """
-Global iterative-cycle hook for `lclaude --cycle` (Claude Code + Basalt-Ada).
+Global iterative-cycle hook for `lclaude --cycle` (v1.1).
 
-Configured via environment variables (no project .claude/settings.json needed):
-  LCYCLE_BASE_URL         Base URL of Basalt-Ada or remote gateway (default http://127.0.0.1:8080)
-  LCYCLE_AUTH_TOKEN       Bearer / X-Remote-Token (default basalt)
-  LCYCLE_LIMIT_MIN        Total cycle duration in minutes (default 60)
-  LCYCLE_WARN_BEFORE_MIN  Minutes before end to trigger wrap-up (default 8)
-  LCYCLE_MIN_CTX_LEFT     Remaining context tokens threshold to trigger wrap-up (default 20000)
-  LCYCLE_WRAP_EFFORT      Reasoning effort during wrap-up (default low)
-  LCYCLE_WRAP_BUDGET      Reasoning token budget during wrap-up (default 2000)
-  LCYCLE_STATE_DIR        Directory for .timer.json / .cycle_done / .all_done
-  LCYCLE_MEMORY_FILE      Path to project memory.md (default <cwd>/memory.md)
+Features:
+  - Auto-initialization of starter memory.md if absent
+  - Automatic Aider RepoMap injection on SessionStart (Tree-sitter + PageRank
+    or zero-dependency stdlib fallback via ~/.claude/lclaude_repomap/repomap_runner.py)
+  - Context (GET /slots) and timer triggers with live reasoning cap (POST /v1/reasoning)
+  - STAGE_DONE / ALL_DONE detection and Stop guard
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 import sys
 import time
 import urllib.request
@@ -40,11 +38,34 @@ MIN_CTX_LEFT = max(1000, _env_int("LCYCLE_MIN_CTX_LEFT", 20000))
 WRAP_EFFORT = os.environ.get("LCYCLE_WRAP_EFFORT", "low").strip() or "low"
 WRAP_BUDGET = max(256, _env_int("LCYCLE_WRAP_BUDGET", 2000))
 
+REPOMAP_PY = os.environ.get("LCLAUDE_REPOMAP_PY", "").strip() or sys.executable
+REPOMAP_SCRIPT = os.environ.get("LCLAUDE_REPOMAP_SCRIPT", "").strip() or str(
+    Path.home() / ".claude" / "lclaude_repomap" / "repomap_runner.py"
+)
+REPOMAP_TOKENS = max(0, _env_int("LCLAUDE_REPOMAP_TOKENS", 1400))
+REPOMAP_CACHE = os.environ.get("LCLAUDE_REPOMAP_CACHE", "").strip()
+
 STATE_DIR = Path(os.environ.get("LCYCLE_STATE_DIR") or (Path.home() / ".claude" / "cycle_state"))
 STATE_DIR.mkdir(parents=True, exist_ok=True)
 TIMER_FILE = STATE_DIR / "timer.json"
 CYCLE_DONE = STATE_DIR / ".cycle_done"
 ALL_DONE = STATE_DIR / ".all_done"
+REPOMAP_STATS_FILE = STATE_DIR / "repomap_stats.jsonl"
+
+STARTER_MEMORY_TEMPLATE = """# Память проекта (lclaude)
+
+## Что сделано
+- (пока нет завершённых этапов)
+
+## На чём остановился
+- Старт проекта.
+
+## Важные нюансы
+- (фиксируй здесь ключевые особенности среды, команды тестов и архитектурные решения)
+
+## Куда двигаться дальше
+1. Выполнить первый незавершённый этап из SPEC.md / задачи.
+"""
 
 
 def _headers() -> dict[str, str]:
@@ -108,14 +129,70 @@ def _save_state(data: dict[str, Any]) -> None:
     TIMER_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
 
+def _project_root(payload: dict[str, Any]) -> Path:
+    env_proj = os.environ.get("LCLAUDE_PROJECT_DIR", "").strip()
+    if env_proj:
+        return Path(env_proj)
+    cwd = payload.get("cwd")
+    if cwd:
+        return Path(cwd)
+    return Path.cwd()
+
+
 def _memory_path(payload: dict[str, Any]) -> Path:
     env_mem = os.environ.get("LCYCLE_MEMORY_FILE", "").strip()
     if env_mem:
         return Path(env_mem)
-    cwd = payload.get("cwd")
-    if cwd:
-        return Path(cwd) / "memory.md"
-    return Path.cwd() / "memory.md"
+    return _project_root(payload) / "memory.md"
+
+
+def _ensure_memory_initialized(mem_path: Path) -> bool:
+    if mem_path.is_file():
+        return False
+    try:
+        mem_path.parent.mkdir(parents=True, exist_ok=True)
+        mem_path.write_text(STARTER_MEMORY_TEMPLATE, encoding="utf-8")
+        return True
+    except Exception:
+        return False
+
+
+def _generate_repomap(project_root: Path, mem_path: Path) -> str:
+    if REPOMAP_TOKENS <= 0 or not REPOMAP_PY or not Path(REPOMAP_PY).is_file():
+        return ""
+    if not Path(REPOMAP_SCRIPT).is_file():
+        return ""
+    cmd = [
+        REPOMAP_PY,
+        REPOMAP_SCRIPT,
+        "--root",
+        str(project_root),
+        "--tokens",
+        str(REPOMAP_TOKENS),
+        "--memory",
+        str(mem_path),
+        "--stats-file",
+        str(REPOMAP_STATS_FILE),
+    ]
+    spec_path = project_root / "SPEC.md"
+    if spec_path.is_file():
+        cmd.extend(["--spec", str(spec_path)])
+    if REPOMAP_CACHE:
+        cmd.extend(["--cache-dir", REPOMAP_CACHE])
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        if res.returncode == 0:
+            return (res.stdout or "").strip()
+    except Exception:
+        pass
+    return ""
 
 
 def _is_memory_write(tool_name: str, payload: dict[str, Any], mem_path: Path) -> bool:
@@ -135,7 +212,6 @@ def _has_all_done_marker(mem_path: Path) -> bool:
     if not mem_path.is_file():
         return False
     try:
-        import re
         text = mem_path.read_text(encoding="utf-8", errors="replace")
         return bool(re.search(r"^\s*(?:STATUS:\s*ALL_DONE|\[ALL_DONE\])\s*$", text, re.MULTILINE))
     except Exception:
@@ -146,7 +222,6 @@ def _has_stage_done_marker(mem_path: Path) -> bool:
     if not mem_path.is_file():
         return False
     try:
-        import re
         text = mem_path.read_text(encoding="utf-8", errors="replace")
         return bool(re.search(r"^\s*(?:STATUS:\s*STAGE_DONE|\[STAGE_DONE\])\s*$", text, re.MULTILINE))
     except Exception:
@@ -158,6 +233,7 @@ def main() -> int:
     payload = json.loads(raw) if raw else {}
     event = str(payload.get("hook_event_name") or "")
     tool_name = str(payload.get("tool_name") or "")
+    proj_root = _project_root(payload)
     mem_path = _memory_path(payload)
     now = time.time()
 
@@ -177,32 +253,49 @@ def main() -> int:
                 flag.unlink(missing_ok=True)
             except Exception:
                 pass
-        # Restore normal reasoning settings for the new cycle
         _post_reasoning({"reset": True})
 
+        _ensure_memory_initialized(mem_path)
+
+        context_parts: list[str] = []
         if mem_path.is_file():
             try:
-                import re
                 raw_mem = mem_path.read_text(encoding="utf-8", errors="replace")
-                cleaned_mem = re.sub(r"(?m)^\s*(?:STATUS:\s*STAGE_DONE|\[STAGE_DONE\])\s*\r?\n?", "", raw_mem)
+                cleaned_mem = re.sub(
+                    r"(?m)^\s*(?:STATUS:\s*STAGE_DONE|\[STAGE_DONE\])\s*\r?\n?", "", raw_mem
+                )
                 if cleaned_mem != raw_mem:
                     mem_path.write_text(cleaned_mem, encoding="utf-8")
                 content = cleaned_mem.strip()
                 if content:
-                    out = {
-                        "hookSpecificOutput": {
-                            "hookEventName": "SessionStart",
-                            "additionalContext": (
-                                "Контекст предыдущей сессии из файла memory.md:\n\n"
-                                f"{content}\n\n"
-                                "Продолжай работу с пункта «куда двигаться дальше». "
-                                "Если вся задача полностью выполнена — напиши в memory.md строку `STATUS: ALL_DONE`."
-                            ),
-                        }
-                    }
-                    print(json.dumps(out, ensure_ascii=False))
+                    context_parts.append(
+                        "Контекст состояния проекта из файла memory.md:\n\n"
+                        f"{content}"
+                    )
             except Exception:
                 pass
+
+        repo_map = _generate_repomap(proj_root, mem_path)
+        if repo_map:
+            context_parts.append(
+                "Актуальная карта репозитория (Aider RepoMap — файлы, классы и сигнатуры; "
+                "используй её сразу, не сканируй проект с нуля через Glob/Read без необходимости):\n\n"
+                f"```text\n{repo_map}\n```"
+            )
+
+        if context_parts:
+            context_parts.append(
+                "Продолжай работу с пункта «Куда двигаться дальше». "
+                "После завершения текущего этапа обнови memory.md и добавь `STATUS: STAGE_DONE` "
+                "(или `STATUS: ALL_DONE`, если вся задача полностью выполнена)."
+            )
+            out = {
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": "\n\n---\n\n".join(context_parts),
+                }
+            }
+            print(json.dumps(out, ensure_ascii=False))
         return 0
 
     if event == "Stop":
@@ -230,7 +323,6 @@ def main() -> int:
     state["tool_calls"] = int(state.get("tool_calls", 0)) + 1
     _save_state(state)
 
-    # After memory.md was saved and .cycle_done created, block any further tool calls
     if CYCLE_DONE.exists():
         out = {
             "decision": "block",
@@ -242,7 +334,6 @@ def main() -> int:
         print(json.dumps(out, ensure_ascii=False))
         return 0
 
-    # Check if model just wrote memory.md
     if _is_memory_write(tool_name, payload, mem_path):
         if _has_all_done_marker(mem_path):
             ALL_DONE.write_text("all_done\n", encoding="utf-8")
@@ -254,13 +345,11 @@ def main() -> int:
         if state.get("wrap_triggered"):
             CYCLE_DONE.write_text(str(state.get("reason") or "wrap") + "\n", encoding="utf-8")
             return 0
-        # Voluntary mid-cycle memory.md update without STAGE_DONE/ALL_DONE — let it continue
         return 0
 
     if state.get("wrap_triggered"):
         return 0
 
-    # Evaluate triggers: (1) Context remaining <= MIN_CTX_LEFT, (2) Timer remaining <= WARN_BEFORE_MIN
     trigger_reason = None
     trigger_detail = ""
 
@@ -296,7 +385,6 @@ def main() -> int:
         state["reason"] = trigger_reason
         _save_state(state)
 
-        # Immediately cap reasoning to low / 2000 tokens for the wrap-up turn
         switched = _post_reasoning({"effort": WRAP_EFFORT, "budget": WRAP_BUDGET})
         switch_note = (
             f"Ограничение размышлений переключено на {WRAP_EFFORT} / {WRAP_BUDGET} токенов."
