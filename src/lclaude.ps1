@@ -169,7 +169,7 @@ if ($configCmd) {
     $curPreset = if ($null -ne $eff) { [string]$eff.preset } else { "" }
     $curModel = if ($null -ne $eff) { [string]$eff.model } else { "" }
     $curCtx = if ($null -ne $eff) { [string]$eff.context } else { "" }
-    $newPreset = (Read-Host "Пресет (Enter = оставить '$curPreset'; варианты: --presets)").Trim()
+    $newPreset = (Read-Host "Пресет (Enter = оставить '$curPreset'; варианты: --presets, custom)").Trim()
     $newModel = (Read-Host "Модель (Enter = оставить '$curModel')").Trim()
     $newCtx = (Read-Host "Контекст, токенов (Enter = оставить '$curCtx')").Trim()
     if (-not $newPreset -and -not $newModel -and -not $newCtx) {
@@ -184,6 +184,39 @@ if ($configCmd) {
     if ($newPreset) { $cfgObj | Add-Member -NotePropertyName "preset" -NotePropertyValue $newPreset -Force }
     if ($newModel) { $cfgObj | Add-Member -NotePropertyName "model" -NotePropertyValue $newModel -Force }
     if ($newCtx -match '^\d+$') { $cfgObj | Add-Member -NotePropertyName "context" -NotePropertyValue ([int]$newCtx) -Force }
+
+    # [6] custom preset: configure context / KV / reasoning / timer / ctx-left by hand
+    if ($newPreset -and ($newPreset -eq "custom")) {
+        $defCtx = if ($newCtx -match '^\d+$') { $newCtx } elseif ($null -ne $eff -and $eff.context) { "$($eff.context)" } else { "65536" }
+        $defKv = if ($null -ne $eff -and $eff.kv_cache) { "$($eff.kv_cache)" } else { "k8v4" }
+        $defEffort = if ($null -ne $eff -and $eff.reasoning_effort) { "$($eff.reasoning_effort)" } else { "low" }
+        $defBudget = if ($null -ne $eff -and $eff.reasoning_budget) { "$($eff.reasoning_budget)" } else { "2500" }
+        $defMin = if ($null -ne $eff -and $eff.minutes) { "$($eff.minutes)" } else { "30" }
+        $defLeft = if ($null -ne $eff -and $eff.ctx_left) { "$($eff.ctx_left)" } else { "0" }
+        $inKv = (Read-Host "KV-кэш (Enter = $defKv)").Trim()
+        $inEffort = (Read-Host "Ризонинг low/medium/high (Enter = $defEffort)").Trim()
+        $inBudget = (Read-Host "Бюджет ризонинга, токенов (Enter = $defBudget)").Trim()
+        $inMin = (Read-Host "Минут на цикл (Enter = $defMin)").Trim()
+        $inLeft = (Read-Host "ctx-left, токенов (0 = авто; Enter = $defLeft)").Trim()
+        $cpCtx = if ($defCtx -match '^\d+$') { [int]$defCtx } else { 65536 }
+        $cpBudget = if ($inBudget -match '^\d+$') { [int]$inBudget } elseif ($defBudget -match '^\d+$') { [int]$defBudget } else { 2500 }
+        $cpMin = if ($inMin -match '^\d+$' -and [int]$inMin -ge 1) { [int]$inMin } elseif ($defMin -match '^\d+$') { [int]$defMin } else { 30 }
+        $cpLeft = if ($inLeft -match '^\d+$') { [int]$inLeft } elseif ($defLeft -match '^\d+$') { [int]$defLeft } else { 0 }
+        $cpWarn = if ($null -ne $eff -and $eff.warn_before) { [int]$eff.warn_before } else { 8 }
+        $cpKv = if ($inKv) { $inKv } else { $defKv }
+        $cpEffort = if ($inEffort) { $inEffort } else { $defEffort }
+        $customObj = [PSCustomObject]@{
+            context          = $cpCtx
+            kv_cache         = $cpKv
+            reasoning_effort = $cpEffort
+            reasoning_budget = $cpBudget
+            minutes          = $cpMin
+            warn_before      = $cpWarn
+            ctx_left         = $cpLeft
+        }
+        $cfgObj | Add-Member -NotePropertyName "custom_preset" -NotePropertyValue $customObj -Force
+        Write-Host "Пресет 'custom' сохранён в конфиг (значения возьмут lclaude и lclaude --cycle)." -ForegroundColor Green
+    }
     $cfgDir = Split-Path -Parent $ConfigPath
     if ($cfgDir -and -not (Test-Path -LiteralPath $cfgDir)) { New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null }
     [System.IO.File]::WriteAllText($ConfigPath, ($cfgObj | ConvertTo-Json -Depth 10), (New-Object System.Text.UTF8Encoding($false)))

@@ -4,8 +4,9 @@ Interactive installer for lclaude + lclaude --cycle (Windows).
 
 A step-by-step "Yes/No" wizard (Enter = accept the default) that:
   * detects the GPU and proposes a matching Basalt engine (Ada / Blackwell / Ampere);
-  * offers a transparent cycle preset and a model pack from the built-in catalog
-    (or a custom local file / custom Hugging Face link);
+  * offers a transparent cycle preset ([6] custom = configure context / KV /
+    reasoning / timer / ctx-left by hand) and a model pack from the built-in
+    catalog (or a custom local file / custom Hugging Face link);
   * can download and unpack basalt.exe automatically (or skip / point to an existing one);
   * generates start_basalt.bat wired to the chosen engine, model and preset;
   * writes ~/.claude/lclaude.json (NEVER touches ~/.claude/settings.json).
@@ -79,6 +80,46 @@ def ask_number(prompt: str, default: int, count: int) -> int:
     except ValueError:
         return default
     return n if 1 <= n <= count else default
+
+
+def ask_int(prompt: str, default: int) -> int:
+    """Integer question; Enter = default, garbage input = default."""
+    try:
+        ans = input(f"{prompt} [{default}]: ").strip()
+    except EOFError:
+        return default
+    if not ans:
+        return default
+    try:
+        return int(ans)
+    except ValueError:
+        return default
+
+
+def ask_custom_preset(cur: dict[str, Any]) -> dict[str, Any]:
+    """Configure the `[6] custom` preset manually (Enter = keep the shown default).
+
+    Asks: context_size, kv_cache, reasoning_effort, reasoning_budget, minutes,
+    ctx_left (0 = auto/safe). Returns a normalized custom preset dict ready for
+    lclaude.json (`preset: "custom"`, `custom_preset: {...}`).
+    """
+    print("\nСвой пресет — ручная настройка (Enter = оставить значение в скобках):")
+    context = ask_int("Контекст, токенов", int(cur.get("context") or 65536))
+    kv = ask_text("KV-кэш (k8v4 / k4v8 и т.п.)", str(cur.get("kv_cache") or "k8v4"))
+    effort = ask_text("Ризонинг (low / medium / high)", str(cur.get("reasoning_effort") or "low"))
+    budget = ask_int("Бюджет ризонинга, токенов", int(cur.get("reasoning_budget") or 2500))
+    minutes = ask_int("Время на цикл, минут", int(cur.get("minutes") or 30))
+    ctx_left = ask_int("ctx-left, токенов (0 = авто/безопасно)", int(cur.get("ctx_left") or 0))
+    merged = {k: cur.get(k) for k in mp.CUSTOM_PRESET_FIELDS}
+    merged.update(
+        context=context,
+        kv_cache=kv,
+        reasoning_effort=effort,
+        reasoning_budget=budget,
+        minutes=minutes,
+        ctx_left=ctx_left or None,  # 0 -> auto (safe compute_ctx_left rule)
+    )
+    return mp.make_custom_preset(None, **merged)
 
 
 # --------------------------------------------------------------------------
@@ -168,27 +209,54 @@ def choose_engine(gpu: dict[str, Any] | None, interactive: bool, cli_engine: str
     return ids[choice - 1]
 
 
-def choose_preset(vram_mb: int | None, interactive: bool, cli_preset: str | None) -> str:
+def choose_preset(
+    vram_mb: int | None,
+    interactive: bool,
+    cli_preset: str | None,
+    existing_custom: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+    """Pick a cycle preset. Returns (preset_name, custom_preset dict | None).
+
+    `custom` (menu item [6]) is configured manually via ask_custom_preset();
+    its defaults come from the VRAM-recommended preset (or the previously
+    saved custom_preset). Non-interactive runs build it without questions.
+    """
     rec = cli_preset or mp.recommend_preset(vram_mb)
-    if rec not in mp.PRESETS:
+    if not mp.is_valid_preset(rec):
         print(f"[!] Неизвестный пресет '{rec}' — использую {mp.DEFAULT_PRESET}.")
         rec = mp.DEFAULT_PRESET
+    recommended = mp.recommend_preset(vram_mb)
+
+    def _build_custom() -> tuple[str, dict[str, Any]]:
+        if isinstance(existing_custom, dict) and existing_custom:
+            cur = mp.make_custom_preset(None, **existing_custom)
+        else:
+            cur = mp.make_custom_preset(recommended)
+        if interactive:
+            cur = ask_custom_preset(cur)
+        return mp.CUSTOM_PRESET_NAME, cur
+
+    if rec == mp.CUSTOM_PRESET_NAME:
+        return _build_custom()
     if not interactive:
-        return rec
+        return rec, None
     p = mp.PRESETS[rec]
     if ask_yes_no(
         f"Пресет {p.name}: контекст {p.context}, ризонинг {p.reasoning_effort}/{p.reasoning_budget}, "
         f"{p.minutes} мин/цикл. Подходит?",
         True,
     ):
-        return rec
+        return rec, None
     names = list(mp.PRESETS)
     print("\nДоступные пресеты:")
     for i, name in enumerate(names, 1):
         pr = mp.PRESETS[name]
         print(f"  [{i}] {pr.name:<17} ctx={pr.context:<7} effort={pr.reasoning_effort}/{pr.reasoning_budget} {pr.description}")
-    choice = ask_number("Выберите пресет", names.index(rec) + 1, len(names))
-    return names[choice - 1]
+    print(f"  [{len(names) + 1}] custom — Свой пресет (настроить контекст, KV, ризонинг, таймер и ctx-left вручную)")
+    choice = ask_number("Выберите пресет", names.index(rec) + 1, len(names) + 1)
+    if choice <= len(names):
+        return names[choice - 1], None
+    return _build_custom()
 
 
 def choose_model(
@@ -357,7 +425,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--install-dir", default=None, help="альтернативный корень установки (замена %USERPROFILE%)")
     parser.add_argument("--target-home", default=None, help="(legacy) альтернативная домашняя папка")
     parser.add_argument("--no-path", action="store_true", help="не менять User PATH в реестре")
-    parser.add_argument("--preset", default=None, help="имя пресета: low_vram / coding_fast / coding_balanced / deep_debug / max_context")
+    parser.add_argument("--preset", default=None,
+                        help="имя пресета: low_vram / coding_fast / coding_balanced / deep_debug / max_context / custom (свой)")
     parser.add_argument("--model", default=None, help="id модели из каталога (см. --list в model_presets.py)")
     parser.add_argument("--engine", default=None, help="движок Basalt: basalt-ada / basalt-blackwell / basalt-ampere")
     parser.add_argument("--basalt-exe", default=None, help="путь к существующему basalt.exe")
@@ -419,9 +488,16 @@ def main(argv: list[str] | None = None) -> int:
         # GPU unknown (no nvidia-smi): use the transparent default preset
         # instead of the conservative low-VRAM guess.
         cli_preset = mp.DEFAULT_PRESET
-    preset_name = choose_preset(vram, interactive, cli_preset)
-    preset = mp.PRESETS[preset_name]
-    print(f"[OK] Пресет: {preset_name} (контекст {preset.context}, {preset.minutes} мин/цикл)")
+    existing_custom = existing.get("custom_preset")
+    if not isinstance(existing_custom, dict):
+        existing_custom = None
+    preset_name, custom_preset = choose_preset(vram, interactive, cli_preset, existing_custom)
+    if preset_name == mp.CUSTOM_PRESET_NAME and custom_preset:
+        print(f"[OK] Пресет: custom (контекст {custom_preset['context']}, {custom_preset['minutes']} мин/цикл)")
+    else:
+        preset = mp.PRESETS.get(preset_name) or mp.PRESETS[mp.DEFAULT_PRESET]
+        preset_name = preset.name
+        print(f"[OK] Пресет: {preset_name} (контекст {preset.context}, {preset.minutes} мин/цикл)")
 
     # ---- model choice + download ----
     model_choice = choose_model(vram, interactive, args.model, args.skip_download)
@@ -460,7 +536,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             want_bat = True
         if want_bat:
-            bat_path = write_bat_for(basalt_exe, model_path, preset_name, engine_id, root)
+            bat_path = write_bat_for(basalt_exe, model_path, preset_name, engine_id, root, custom_preset)
             server_bat = str(bat_path)
             print(f"[OK] Создан {bat_path}")
 
@@ -487,7 +563,11 @@ def main(argv: list[str] | None = None) -> int:
         cli_overrides["model_id"] = model_choice["id"]
     if model_name:
         cli_overrides["model"] = model_name
-    eff = mp.resolve_effective_settings(existing, preset_override=preset_name, cli_overrides=cli_overrides)
+    resolve_cfg = dict(existing)
+    if preset_name == mp.CUSTOM_PRESET_NAME and custom_preset:
+        # freshly configured custom preset wins over any stale one in config
+        resolve_cfg["custom_preset"] = custom_preset
+    eff = mp.resolve_effective_settings(resolve_cfg, preset_override=preset_name, cli_overrides=cli_overrides)
     if model_path:
         eff["model_path"] = model_path
     if server_bat:
@@ -521,6 +601,10 @@ def main(argv: list[str] | None = None) -> int:
         cfg["custom_model"] = {"name": model_choice.get("name") or "", "path": model_path}
         if model_choice.get("url"):
             cfg["custom_model"]["hf_url"] = model_choice["url"]
+    if preset_name == mp.CUSTOM_PRESET_NAME:
+        # [6] custom: keep the user-tuned parameters so lclaude / lclaude --cycle
+        # and start_basalt.bat pick them up on every run
+        cfg["custom_preset"] = eff.get("custom_preset") or custom_preset
 
     # ---- write files ----
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -602,13 +686,31 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def write_bat_for(basalt_exe: str, model_path: str, preset_name: str, engine_id: str, root: Path) -> Path:
-    preset = mp.PRESETS.get(preset_name) or mp.PRESETS[mp.DEFAULT_PRESET]
+def write_bat_for(
+    basalt_exe: str,
+    model_path: str,
+    preset_name: str,
+    engine_id: str,
+    root: Path,
+    custom_preset: dict[str, Any] | None = None,
+) -> Path:
+    """Generate start_basalt.bat for the active preset (built-in or [6] custom)."""
+    if preset_name == mp.CUSTOM_PRESET_NAME and isinstance(custom_preset, dict):
+        context = custom_preset.get("context")
+        kv_cache = custom_preset.get("kv_cache")
+        effort = custom_preset.get("reasoning_effort")
+        budget = custom_preset.get("reasoning_budget")
+    else:
+        preset = mp.PRESETS.get(preset_name) or mp.PRESETS[mp.DEFAULT_PRESET]
+        context = preset.context
+        kv_cache = preset.kv_cache
+        effort = preset.reasoning_effort
+        budget = preset.reasoning_budget
     settings = {
-        "context": preset.context,
-        "kv_cache": preset.kv_cache,
-        "reasoning_effort": preset.reasoning_effort,
-        "reasoning_budget": preset.reasoning_budget,
+        "context": context,
+        "kv_cache": kv_cache,
+        "reasoning_effort": effort,
+        "reasoning_budget": budget,
     }
     return bs.write_start_basalt_bat(root / ".claude" / "start_basalt.bat", basalt_exe=basalt_exe, model_path=model_path, settings=settings)
 

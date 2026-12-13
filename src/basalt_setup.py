@@ -4,9 +4,13 @@ Basalt engine / model download helpers for the lclaude installer (Windows, stdli
 
 Provides:
   * find_basalt_exe()        — locate an already installed basalt.exe;
+  * download_with_progress() — unified downloader with a LIVE progress bar
+                               (speed + ETA, >= 4 updates/s, flush=True) and
+                               [1/3]-[3/3] stage lines for every download;
   * download_basalt_release()— fetch the latest Windows .zip of a Basalt fork
                                from the GitHub Releases API (verified URLs only,
-                               see model_presets.BASALT_ENGINES);
+                               see model_presets.BASALT_ENGINES), with per-file
+                               extraction progress;
   * download_model_pack()    — fetch a .basalt pack from Hugging Face
                                (catalog entry, repo/filename or a direct URL),
                                with .part resume / clean cancel and free-space
@@ -33,11 +37,12 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, TextIO
 
 try:
     from model_presets import (
@@ -64,6 +69,10 @@ except ImportError:  # when imported as part of a package / tests
 USER_AGENT = "lclaude-installer"
 DEFAULT_TIMEOUT = 60.0
 CHUNK_SIZE = 1024 * 256  # 256 KiB
+
+# Live progress bar (speed + ETA), refreshed at least 4 times per second.
+PROGRESS_BAR_LEN = 20
+PROGRESS_MIN_INTERVAL = 0.25  # seconds between live updates (~4 Hz)
 
 # Claude Code CLI installation (verified URL from SPEC.md — official Anthropic installer)
 CLAUDE_NATIVE_INSTALLER_URL = "https://claude.ai/install.ps1"
@@ -245,14 +254,22 @@ def install_claude_code_cli(
             "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
             f"irm {CLAUDE_NATIVE_INSTALLER_URL} | iex",
         ]
+        # The native installer is fetched by PowerShell itself (`irm | iex`), so
+        # byte-level progress is not observable — show the stage plan with
+        # flush=True instead of a fake bar.
+        print("[1/3] Подключение к серверу claude.ai...", flush=True)
+        print(f"[2/3] Скачивание и установка Claude Code CLI ({CLAUDE_NATIVE_INSTALLER_URL})...", flush=True)
     elif method == "winget":
         cmd = ["winget", "install", CLAUDE_WINGET_ID,
                "--accept-package-agreements", "--accept-source-agreements"]
+        print("[1/3] Подключение к источнику winget...", flush=True)
+        print(f"[2/3] Установка Claude Code CLI (winget install {CLAUDE_WINGET_ID})...", flush=True)
     else:
         result["error"] = f"Неизвестный способ установки Claude Code CLI: {method}"
         return result
 
     rc, output = run_command(cmd, timeout=timeout)
+    print("[3/3] Проверка установки claude.exe...", flush=True)
     if rc != 0:
         tail = [ln for ln in (output or "").strip().splitlines() if ln.strip()][-3:]
         detail = ("\n" + "\n".join(tail)) if tail else ""
@@ -340,22 +357,39 @@ def select_release_asset(release: dict[str, Any]) -> dict[str, Any] | None:
     return zips[0]
 
 
-def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> tuple[Path | None, str | None]:
-    """Extract a zip into dest_dir with zip-slip protection.
+def _safe_extract_zip(zip_path: Path, dest_dir: Path,
+                      progress_stream: TextIO | None = None) -> tuple[Path | None, str | None]:
+    """Extract a zip into dest_dir with zip-slip protection and per-file progress.
 
+    All members are validated BEFORE anything is written; extraction then shows
+    `Распаковка: X / N файлов` (flush=True) instead of a silent extractall().
     Returns (basalt_exe_path, None) or (None, error_message).
     """
     dest_root = dest_dir.resolve()
+    stream = progress_stream if progress_stream is not None else sys.stderr
     try:
         with zipfile.ZipFile(zip_path) as zf:
-            for member in zf.infolist():
+            members = zf.infolist()
+            for member in members:
                 name = member.filename.replace("\\", "/")
                 if name.startswith(("/", "\\")) or ":" in name.split("/")[0]:
                     return None, f"Небезопасный путь в ZIP: {name}"
                 target = (dest_root / name).resolve()
                 if not str(target).startswith(str(dest_root) + os.sep) and target != dest_root:
                     return None, f"Обнаружена попытка zip-slip: {name}"
-            zf.extractall(dest_root)
+            total = len(members)
+            for idx, member in enumerate(members, 1):
+                zf.extract(member, dest_root)
+                try:
+                    stream.write(f"\r  Распаковка: {idx} / {total} файлов")
+                    stream.flush()
+                except Exception:
+                    pass
+            try:
+                stream.write("\n")
+                stream.flush()
+            except Exception:
+                pass
     except zipfile.BadZipFile:
         return None, f"Повреждённый ZIP-архив: {zip_path}"
     except OSError as exc:
@@ -382,13 +416,37 @@ def engine_releases_page(engine_id: str | None) -> str:
     return str(engine.get("repo", "")).rstrip("/") + "/releases/latest"
 
 
+def _fanout_callback(
+    printer: ProgressPrinter | None,
+    extra: Callable[[int, int | None], None] | None,
+) -> Callable[[int, int | None], None] | None:
+    """Combine the live ProgressPrinter with an optional legacy callback."""
+    if printer is None:
+        return extra
+    if extra is None:
+        return printer.tick
+
+    def cb(done: int, total: int | None) -> None:
+        printer.tick(done, total)
+        try:
+            extra(done, total)
+        except Exception:
+            pass
+
+    return cb
+
+
 def download_basalt_release(
     engine_id: str | None,
     dest_dir: str | Path,
     progress: Callable[[int, int | None], None] | None = None,
     timeout: float = DEFAULT_TIMEOUT,
+    stream: TextIO | None = None,
 ) -> dict[str, Any]:
     """Download and unpack the latest Windows release of a Basalt engine.
+
+    Shows the full stage plan with a live progress bar (speed + ETA):
+      [1/3] Подключение -> [2/3] Скачивание -> [3/3] Распаковка (per-file).
 
     Returns a structured result (never raises):
       {"ok": bool, "engine": str, "exe": str|None, "zip": str|None,
@@ -405,6 +463,9 @@ def download_basalt_release(
         "error": None,
         "page": page,
     }
+
+    printer = ProgressPrinter(label=f"Basalt {engine.get('name') or engine_id}", stream=stream)
+    printer.stage(1, 3, "Подключение к серверу GitHub...")
 
     release, err = http_get_json(str(engine.get("releases_api")), timeout=timeout)
     if err:
@@ -434,13 +495,16 @@ def download_basalt_release(
         result["error"] = f"Не удалось создать папку {dest}: {exc}"
         return result
 
-    zip_path, err = _download_file(download_url, dest / str(asset.get("name")), progress=progress, timeout=timeout)
+    cb = _fanout_callback(printer, progress)
+    zip_path, err = _download_file(download_url, dest / str(asset.get("name")), progress=cb, timeout=timeout)
     if err:
+        printer.finish()
         result["error"] = f"{err}\nРучная установка: {page}"
         return result
     result["zip"] = str(zip_path)
 
-    exe, err = _safe_extract_zip(zip_path, dest)
+    printer.stage(3, 3, "Распаковка архива...")
+    exe, err = _safe_extract_zip(zip_path, dest, progress_stream=printer.stream)
     if err:
         result["error"] = err
         return result
@@ -488,18 +552,161 @@ def _format_size(n: int) -> str:
     return f"{size:.1f} GiB"
 
 
-def _default_progress_cb(stream: Any) -> Callable[[int, int | None], None]:
-    def cb(downloaded: int, total: int | None) -> None:
-        if total:
-            bar_len = 30
-            filled = min(bar_len, int(bar_len * downloaded / total))
-            bar = "#" * filled + "-" * (bar_len - filled)
-            stream.write(f"\r  [{bar}] {_format_size(downloaded)} / {_format_size(total)}")
-        else:
-            stream.write(f"\r  {_format_size(downloaded)}")
-        stream.flush()
+# --------------------------------------------------------------------------
+# Live progress bar (speed + ETA) shared by ALL downloads
+# --------------------------------------------------------------------------
 
-    return cb
+
+def format_eta(seconds: float | None) -> str:
+    """Human ETA: '48:12' (mm:ss) or '1:02:03' (h:mm:ss); None -> '--:--'."""
+    if seconds is None or seconds != seconds or seconds < 0:  # NaN / negative
+        return "--:--"
+    total = int(seconds)
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def format_speed(bps: float | None) -> str:
+    """Human transfer rate: '16.2 MB/s'; None/<=0 -> '-- MB/s'."""
+    if bps is None or bps != bps or bps <= 0:
+        return "-- MB/s"
+    return f"{bps / (1024.0 * 1024.0):.1f} MB/s"
+
+
+def _gib(n: float) -> str:
+    return f"{float(n) / (1024.0 ** 3):.1f}"
+
+
+def format_progress_line(done: int, total: int | None, speed: float | None = None,
+                         eta: float | None = None, label: str = "") -> str:
+    """One live progress line: `[███░░░] 42.3% | 33.8 / 79.9 GiB | 16.2 MB/s | ETA 48:12`."""
+    total = int(total or 0)
+    if total > 0:
+        pct = max(0.0, min(100.0, done * 100.0 / total))
+        filled = min(PROGRESS_BAR_LEN, int(PROGRESS_BAR_LEN * pct / 100.0))
+        bar = "█" * filled + "░" * (PROGRESS_BAR_LEN - filled)
+        size = f"{pct:.1f}% | {_gib(done)} / {_gib(total)} GiB"
+    else:
+        bar = "█" * PROGRESS_BAR_LEN
+        size = f"? | {_format_size(done)}"
+    line = f"[{bar}] {size} | {format_speed(speed)} | ETA {format_eta(eta)}"
+    return f"{label}: {line}" if label else line
+
+
+class ProgressPrinter:
+    """Live single-line progress with speed + ETA, throttled to >= 4 updates/s.
+
+    Usable as the `progress(downloaded, total)` callback of `_download_file`
+    (the final `progress(0, 0)` call terminates the bar with a newline).
+    Every write is followed by flush=True so output is live even when piped.
+    """
+
+    def __init__(self, label: str = "", stream: TextIO | None = None,
+                 min_interval: float = PROGRESS_MIN_INTERVAL):
+        self.label = label
+        self.stream = stream if stream is not None else sys.stderr
+        self.min_interval = float(min_interval)
+        self._stage_shown = False
+        self._finished = False
+        self._last_print = 0.0
+        self._t_last: float | None = None
+        self._d_last = 0
+        self.renders = 0  # observable counter (tests / debugging)
+
+    def _write(self, text: str) -> None:
+        try:
+            self.stream.write(text + "\n")
+            self.stream.flush()
+        except Exception:
+            pass
+
+    def stage(self, step: int, total_steps: int, text: str) -> None:
+        """Print a `[step/total_steps] text` stage line (flush=True)."""
+        self._write(f"[{step}/{total_steps}] {text}")
+        if step >= 2:
+            self._stage_shown = True
+
+    def tick(self, downloaded: int, total: int | None) -> None:
+        """progress-callback: live update (throttled) + stage-2 announcement."""
+        if self._finished:
+            return
+        if not total:  # reset signal progress(0, 0) from _download_file
+            self.finish()
+            return
+        now = time.monotonic()
+        if not self._stage_shown:
+            self._stage_shown = True
+            self._write("[2/3] Скачивание...")
+            self._t_last, self._d_last = now, downloaded
+        if downloaded >= total:
+            self._render(downloaded, total, now)
+            self.finish()
+            return
+        if now - self._last_print >= self.min_interval:
+            self._render(downloaded, total, now)
+
+    def _render(self, downloaded: int, total: int, now: float) -> None:
+        speed: float | None = None
+        if self._t_last is not None and now > self._t_last and downloaded > self._d_last:
+            speed = (downloaded - self._d_last) / (now - self._t_last)
+        eta = (total - downloaded) / speed if speed and speed > 0 else None
+        line = format_progress_line(downloaded, total, speed, eta, self.label)
+        try:
+            self.stream.write("\r" + line)
+            self.stream.flush()
+        except Exception:
+            pass
+        self.renders += 1
+        self._last_print = now
+        self._t_last, self._d_last = now, downloaded
+
+    def finish(self) -> None:
+        """Terminate the live line with a newline (idempotent)."""
+        if self._finished:
+            return
+        self._finished = True
+        try:
+            self.stream.write("\n")
+            self.stream.flush()
+        except Exception:
+            pass
+
+
+def download_with_progress(
+    url: str,
+    dest_path: str | Path,
+    label: str = "",
+    timeout: float = DEFAULT_TIMEOUT,
+    stream: TextIO | None = None,
+    progress: Callable[[int, int | None], None] | None = None,
+) -> dict[str, Any]:
+    """Unified download with a live progress bar (speed + ETA, >= 4 updates/s).
+
+    Prints the stage plan with flush=True:
+      [1/3] Подключение к серверу... -> [2/3] Скачивание... (live bar)
+      -> [3/3] Проверка файла...
+    Used for Basalt engine .zip (GitHub Releases), .basalt model packs
+    (Hugging Face) and any other large file. Returns a structured result:
+      {"ok": bool, "path": str|None, "url": str, "error": str|None}
+    """
+    printer = ProgressPrinter(label=label, stream=stream)
+    printer.stage(1, 3, "Подключение к серверу...")
+
+    def _fanout(done: int, total: int | None) -> None:
+        printer.tick(done, total)
+        if progress:
+            try:
+                progress(done, total)
+            except Exception:
+                pass
+
+    path, err = _download_file(str(url), Path(dest_path), progress=_fanout, timeout=timeout)
+    if err:
+        printer.finish()
+        return {"ok": False, "path": None, "url": str(url), "error": err}
+    printer.stage(3, 3, "Проверка файла... OK")
+    return {"ok": True, "path": str(path), "url": str(url), "error": None}
 
 
 def _download_file(
@@ -608,8 +815,12 @@ def download_model_pack(
     filename: str | None = None,
     progress: Callable[[int, int | None], None] | None = None,
     timeout: float = DEFAULT_TIMEOUT,
+    stream: TextIO | None = None,
 ) -> dict[str, Any]:
-    """Download a .basalt model pack. Returns a structured result dict."""
+    """Download a .basalt model pack (live progress bar with speed + ETA).
+
+    Returns a structured result dict: {"ok", "path", "url", "error"}.
+    """
     url, err = resolve_model_url(model_ref)
     if err:
         return {"ok": False, "path": None, "url": None, "error": err}
@@ -624,10 +835,9 @@ def download_model_pack(
         else:
             name = "model.basalt"
     dest = Path(dest_dir) / name
-    path, err = _download_file(url, dest, progress=progress, timeout=timeout)
-    if err:
-        return {"ok": False, "path": None, "url": url, "error": err}
-    return {"ok": True, "path": str(path), "url": url, "error": None}
+    res = download_with_progress(url, dest, label="Модель", timeout=timeout,
+                                 stream=stream, progress=progress)
+    return res
 
 
 # --------------------------------------------------------------------------
@@ -745,12 +955,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if exe else 1
 
     if args.cmd == "download-engine":
-        res = download_basalt_release(args.engine, args.dest, progress=_default_progress_cb(sys.stderr))
+        # live progress bar (speed + ETA) is built in — printed to stderr
+        res = download_basalt_release(args.engine, args.dest)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res["ok"] else 1
 
     if args.cmd == "download-model":
-        res = download_model_pack(args.model, args.dest, progress=_default_progress_cb(sys.stderr))
+        res = download_model_pack(args.model, args.dest)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res["ok"] else 1
 

@@ -73,8 +73,8 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "filename": "Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt",
         "size": "~24.7 GiB",
         "vram_mb": 8192,
-        "ram_note": "8 GB VRAM + 32 GB RAM (DFlash 2 + MTP)",
-        "description": "Компактная Qwen4-35B-A3B под 8 ГБ VRAM + 32 ГБ RAM",
+        "ram_note": "8 GB VRAM + 32 GB RAM",
+        "description": "Qwen4-35B-A3B STQ 2.500bpw + DFlash2 & MTP (8 GB VRAM + 32 GB RAM)",
     },
     "qwen4-stq-12gb": {
         "id": "qwen4-stq-12gb",
@@ -84,7 +84,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "size": "~25.6 GiB",
         "vram_mb": 12288,
         "ram_note": "12 GB VRAM + 32 GB RAM",
-        "description": "Сбалансированная Qwen4-35B-A3B под 12 ГБ VRAM + 32 ГБ RAM",
+        "description": "Qwen4-35B-A3B STQ 2.750bpw + DFlash2 & MTP (12 GB VRAM + 32 GB RAM)",
     },
     "qwen4-stq-16gb": {
         "id": "qwen4-stq-16gb",
@@ -93,8 +93,8 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "filename": "Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt",
         "size": "~26.6 GiB",
         "vram_mb": 16384,
-        "ram_note": "16 GB VRAM",
-        "description": "Максимальное STQ-качество Qwen4-35B-A3B под 16 ГБ VRAM",
+        "ram_note": "16 GB VRAM + 32 GB RAM",
+        "description": "Qwen4-35B-A3B STQ 3.000bpw + DFlash2 & MTP (16 GB VRAM + 32 GB RAM)",
     },
     "qwen4-nvfp4": {
         "id": "qwen4-nvfp4",
@@ -104,7 +104,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "size": "~32.0 GiB",
         "vram_mb": 16384,
         "ram_note": "16-32 GB VRAM",
-        "description": "Официальный калиброванный NVFP4-пак Qwen4-35B-A3B (16-32 GB VRAM)",
+        "description": "Qwen4-35B-A3B NVFP4 калиброванный + DFlash2 & MTP (16–32 GB VRAM)",
     },
     "swift-qwen4-nvfp4": {
         "id": "swift-qwen4-nvfp4",
@@ -114,7 +114,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "size": "~32.0 GiB",
         "vram_mb": 16384,
         "ram_note": "16-32 GB VRAM",
-        "description": "Swift-Qwen4-35B-A3B NVFP4 (~вдвое меньше thinking-токенов, 16-32 GB VRAM)",
+        "description": "Swift-Qwen4-35B-A3B NVFP4 + DFlash2 & MTP (~2x короче thinking, 16–32 GB VRAM)",
     },
     "qwen38-fn-iq2xs": {
         "id": "qwen38-fn-iq2xs",
@@ -256,11 +256,32 @@ PRESETS: dict[str, Preset] = {
 
 DEFAULT_PRESET = "coding_balanced"
 
+# Pseudo-preset "[6] custom": parameters are configured by the user and stored
+# in lclaude.json as {"preset": "custom", "custom_preset": {...}}.
+CUSTOM_PRESET_NAME = "custom"
+CUSTOM_PRESET_FIELDS = (
+    "context",
+    "kv_cache",
+    "reasoning_effort",
+    "reasoning_budget",
+    "minutes",
+    "warn_before",
+    "ctx_left",
+)
+
 
 def get_preset(name: str | None) -> Preset | None:
     if not name:
         return None
     return PRESETS.get(str(name).strip())
+
+
+def is_valid_preset(name: str | None) -> bool:
+    """True for the built-in preset names AND the special "custom" preset."""
+    if not name:
+        return False
+    n = str(name).strip()
+    return n in PRESETS or n == CUSTOM_PRESET_NAME
 
 
 def preset_dict(name: str | None) -> dict[str, Any]:
@@ -276,6 +297,55 @@ def preset_dict(name: str | None) -> dict[str, Any]:
         "minutes": p.minutes,
         "warn_before": p.warn_before,
     }
+
+
+def make_custom_preset(base: str | None = None, **overrides: Any) -> dict[str, Any]:
+    """Build a normalized, serializable "custom" preset dict.
+
+    Starts from a built-in base preset (default: DEFAULT_PRESET) and applies the
+    user overrides (context / kv_cache / reasoning_effort / reasoning_budget /
+    minutes / warn_before / ctx_left). Invalid values silently fall back to the
+    base preset; ctx_left = None/0 means "auto" (safe compute_ctx_left rule).
+    """
+    p = get_preset(base) or PRESETS[DEFAULT_PRESET]
+    cp: dict[str, Any] = {
+        "context": int(p.context),
+        "kv_cache": str(p.kv_cache),
+        "reasoning_effort": str(p.reasoning_effort),
+        "reasoning_budget": int(p.reasoning_budget),
+        "minutes": int(p.minutes),
+        "warn_before": int(p.warn_before),
+        "ctx_left": None,  # auto-computed from context below
+    }
+    for key, val in overrides.items():
+        if key not in CUSTOM_PRESET_FIELDS or val is None:
+            continue
+        if key != "ctx_left" and str(val).strip() == "":
+            continue
+        cp[key] = val
+    # --- normalize types (broken input -> base preset value) ---
+    try:
+        cp["context"] = max(1024, int(cp["context"]))
+    except (TypeError, ValueError):
+        cp["context"] = int(p.context)
+    kv = str(cp["kv_cache"]).strip()
+    cp["kv_cache"] = kv if kv else str(p.kv_cache)
+    effort = str(cp["reasoning_effort"]).strip().lower()
+    cp["reasoning_effort"] = effort if effort in ("low", "medium", "high") else str(p.reasoning_effort)
+    for int_key in ("reasoning_budget", "minutes", "warn_before"):
+        try:
+            cp[int_key] = max(0, int(cp[int_key]))
+        except (TypeError, ValueError):
+            cp[int_key] = int(getattr(p, int_key))
+    cp["minutes"] = max(1, cp["minutes"])
+    cp["warn_before"] = min(cp["warn_before"], max(0, cp["minutes"] - 1))
+    # ctx-left: explicit positive value wins (safe 45% cap), otherwise auto
+    try:
+        ov = int(cp["ctx_left"]) if cp["ctx_left"] not in (None, "") else None
+    except (TypeError, ValueError):
+        ov = None
+    cp["ctx_left"] = compute_ctx_left(cp["context"], ov)
+    return cp
 
 
 # --------------------------------------------------------------------------
@@ -457,6 +527,7 @@ CONFIG_KEYS = (
     "ctx_left",
     "no_commit",
     "custom_model",
+    "custom_preset",
 )
 
 
@@ -530,18 +601,24 @@ def resolve_effective_settings(
     cfg = cfg if isinstance(cfg, dict) else {}
     eff: dict[str, Any] = dict(_SAFE_DEFAULTS)
 
-    # Layer 1: preset (explicit --preset wins over the one stored in config)
-    preset_name = preset_override or cfg.get("preset") or DEFAULT_PRESET
-    preset = get_preset(preset_name) or PRESETS[DEFAULT_PRESET]
-    preset_name = preset.name
+    # Layer 1: preset (explicit --preset wins over the one stored in config).
+    # "custom" is a valid pseudo-preset: its fields come from cfg["custom_preset"]
+    # (layer 2.5 below), with the built-in default preset as the base.
+    preset_name = str(preset_override or cfg.get("preset") or DEFAULT_PRESET).strip()
+    if preset_name == CUSTOM_PRESET_NAME:
+        base = PRESETS[DEFAULT_PRESET]
+        preset_name = CUSTOM_PRESET_NAME
+    else:
+        base = get_preset(preset_name) or PRESETS[DEFAULT_PRESET]
+        preset_name = base.name
     eff.update(
         preset=preset_name,
-        context=preset.context,
-        kv_cache=preset.kv_cache,
-        reasoning_effort=preset.reasoning_effort,
-        reasoning_budget=preset.reasoning_budget,
-        minutes=preset.minutes,
-        warn_before=preset.warn_before,
+        context=base.context,
+        kv_cache=base.kv_cache,
+        reasoning_effort=base.reasoning_effort,
+        reasoning_budget=base.reasoning_budget,
+        minutes=base.minutes,
+        warn_before=base.warn_before,
     )
 
     # Layer 2: saved config (skip None / empty-string values).
@@ -555,10 +632,39 @@ def resolve_effective_settings(
             continue
         if key in cfg and cfg[key] is not None and cfg[key] != "":
             eff[key] = cfg[key]
-    if not get_preset(eff.get("preset")):
+    if not is_valid_preset(eff.get("preset")):
         eff["preset"] = preset_name
     if eff.get("engine") not in BASALT_ENGINES:
         eff["engine"] = DEFAULT_ENGINE
+
+    # Layer 2.5: the "custom" pseudo-preset — apply cfg["custom_preset"] fields
+    # (normalized; invalid entries fall back to the base preset values).
+    if eff.get("preset") == CUSTOM_PRESET_NAME:
+        raw_cp = cfg.get("custom_preset")
+        cp = make_custom_preset(
+            DEFAULT_PRESET,
+            **(raw_cp if isinstance(raw_cp, dict) else {}),
+        )
+        eff.update(
+            context=cp["context"],
+            kv_cache=cp["kv_cache"],
+            reasoning_effort=cp["reasoning_effort"],
+            reasoning_budget=cp["reasoning_budget"],
+            minutes=cp["minutes"],
+            warn_before=cp["warn_before"],
+            custom_preset=cp,
+        )
+        # explicit ctx_left from the custom preset wins over auto-computation
+        # (a later CLI --ctx-left still overrides it, layer 4)
+        raw_left = raw_cp.get("ctx_left") if isinstance(raw_cp, dict) else None
+        try:
+            left_val = int(raw_left) if raw_left not in (None, "") else None
+        except (TypeError, ValueError):
+            left_val = None
+        if left_val and left_val > 0:
+            eff["ctx_left"] = left_val
+    else:
+        eff.pop("custom_preset", None)
 
     # Layer 3: custom model (name / local path / optional HF URL / server URL /
     # custom ctx / effort / budget)
@@ -652,6 +758,7 @@ def _print_presets_table() -> None:
     print()
     for name, p in PRESETS.items():
         print(f"  {name:<17} {p.description}")
+    print(f"  [6] {CUSTOM_PRESET_NAME:<17} Свой пресет (настроить контекст, KV, ризонинг, таймер и ctx-left вручную: install.py или lclaude --config)")
 
 
 def _print_models_table() -> None:
@@ -740,7 +847,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # --resolve
     overrides: dict[str, Any] = {}
-    if args.preset and args.preset in PRESETS:
+    if args.preset and is_valid_preset(args.preset):
         overrides["preset"] = args.preset
     eff = resolve_from_cli(args.config, preset=args.preset, cli_overrides=overrides or None)
     if args.json:
