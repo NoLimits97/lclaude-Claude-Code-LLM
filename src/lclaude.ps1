@@ -1,6 +1,200 @@
 ﻿[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 [Console]::InputEncoding  = [System.Text.Encoding]::UTF8
 
+$ErrorActionPreference = "Continue"
+
+# ---------------------------------------------------------------------------
+# Helpers: config path (LCLAUDE_CONFIG override for isolated/testing setups),
+# python lookup and model_presets.py bridge (single source of truth for
+# presets/catalog/ctx-left logic — never duplicated here).
+# ---------------------------------------------------------------------------
+
+function Get-LclaudeConfigPath {
+    if (-not [string]::IsNullOrWhiteSpace($env:LCLAUDE_CONFIG)) { return $env:LCLAUDE_CONFIG }
+    return (Join-Path (Join-Path $env:USERPROFILE ".claude") "lclaude.json")
+}
+
+function Find-PythonExe {
+    if (-not [string]::IsNullOrWhiteSpace($env:LCLAUDE_PYTHON)) {
+        if (Test-Path -LiteralPath $env:LCLAUDE_PYTHON) { return $env:LCLAUDE_PYTHON }
+    }
+    $py = Get-Command python -ErrorAction SilentlyContinue
+    if ($py) { return $py.Source }
+    return $null
+}
+
+$ConfigPath = Get-LclaudeConfigPath
+$PresetsScript = Join-Path $PSScriptRoot "model_presets.py"
+
+function Invoke-ModelPresets {
+    # Runs model_presets.py with the given arguments; returns captured output lines or $null.
+    param([string[]]$ScriptArgs = @())
+    if (-not (Test-Path -LiteralPath $PresetsScript)) { return $null }
+    $py = Find-PythonExe
+    if ([string]::IsNullOrWhiteSpace($py)) { return $null }
+    try {
+        $out = & $py @ScriptArgs 2>$null
+        if ($LASTEXITCODE -ne 0) { return $null }
+        return @($out)
+    } catch {
+        return $null
+    }
+}
+
+function Get-EffectiveSettings {
+    # Effective settings (preset + config + CLI priority) as a PS object, or $null.
+    param([string]$PresetOverride = "")
+    $pyArgs = @($PresetsScript, "--resolve", "--json", "--config", $ConfigPath)
+    if (-not [string]::IsNullOrWhiteSpace($PresetOverride)) { $pyArgs += @("--preset", $PresetOverride) }
+    $out = Invoke-ModelPresets -ScriptArgs $pyArgs
+    if ($null -eq $out) { return $null }
+    $json = ($out -join "`n").Trim()
+    if (-not $json) { return $null }
+    try { return ($json | ConvertFrom-Json) } catch { return $null }
+}
+
+function Write-Info([string]$text) {
+    if ($env:NO_COLOR -eq "1") { Write-Host $text } else { Write-Host $text -ForegroundColor Cyan }
+}
+
+function Write-ParamSummary {
+    # Compact one-block summary of active parameters (NO_COLOR aware).
+    param(
+        [string]$Profile = "",
+        [string]$Preset = "-",
+        [string]$Model = "-",
+        [string]$Url = "-",
+        $Eff = $null,
+        [string]$NoCommitState = "вкл"
+    )
+    Write-Info "[lclaude] профиль: $Profile | пресет: $Preset | модель: $Model | сервер: $Url"
+    if ($null -ne $Eff) {
+        try {
+            Write-Info ("[lclaude] контекст: {0} (kv={1}) | ctx-left: {2} | таймер: {3} мин (сворачивание за {4}) | ризонинг: {5}/{6} | автокоммит: {7}" -f `
+                $Eff.context, $Eff.kv_cache, $Eff.ctx_left, $Eff.minutes, $Eff.warn_before, `
+                $Eff.reasoning_effort, $Eff.reasoning_budget, $NoCommitState)
+        } catch {}
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Argument parsing (single pass; informational commands are handled before
+# the claude.exe check so they work on any machine).
+# ---------------------------------------------------------------------------
+
+$mode = $null
+$cycleMode = $false
+$showPresets = $false
+$showModels = $false
+$configCmd = $false
+$configShow = $false
+$presetName = $null
+$noCommit = $false
+$forwardArgs = @()
+
+for ($i = 0; $i -lt $args.Count; $i++) {
+    $a = $args[$i]
+    switch ($a) {
+        "--cycle"     { $cycleMode = $true }
+        "-c"          { $cycleMode = $true }
+        "--normal"    { if ($null -eq $mode) { $mode = "normal" } else { $forwardArgs += $a } }
+        "-n"          { if ($null -eq $mode) { $mode = "normal" } else { $forwardArgs += $a } }
+        "--local"     { if ($null -eq $mode) { $mode = "local" } else { $forwardArgs += $a } }
+        "-l"          { if ($null -eq $mode) { $mode = "local" } else { $forwardArgs += $a } }
+        "--local-mcp" { if ($null -eq $mode) { $mode = "local-mcp" } else { $forwardArgs += $a } }
+        "-lm"         { if ($null -eq $mode) { $mode = "local-mcp" } else { $forwardArgs += $a } }
+        "--presets"   { $showPresets = $true }
+        "--models"    { $showModels = $true }
+        "--config"    {
+            $configCmd = $true
+            if (($i + 1) -lt $args.Count -and $args[$i + 1] -eq "--show") { $configShow = $true; $i++ }
+        }
+        "--preset"    {
+            if (($i + 1) -lt $args.Count -and $args[$i + 1] -notmatch "^-") { $presetName = $args[++$i] }
+            else { Write-Host "Ошибка: флаг --preset требует имя пресета (см. --presets)." -ForegroundColor Red; exit 1 }
+        }
+        "--no-commit" { $noCommit = $true }
+        default       { $forwardArgs += $a }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Informational commands: --presets / --models / --config [--show]
+# ---------------------------------------------------------------------------
+
+if ($showPresets) {
+    $out = Invoke-ModelPresets -ScriptArgs @($PresetsScript, "--list")
+    if ($null -eq $out) {
+        Write-Host "Ошибка: не удалось запустить model_presets.py (нужен Python 3.10+ в PATH или LCLAUDE_PYTHON)." -ForegroundColor Red
+        exit 1
+    }
+    $out | ForEach-Object { Write-Host $_ }
+    exit 0
+}
+
+if ($showModels) {
+    $out = Invoke-ModelPresets -ScriptArgs @($PresetsScript, "--list-models")
+    if ($null -eq $out) {
+        Write-Host "Ошибка: не удалось запустить model_presets.py (нужен Python 3.10+ в PATH или LCLAUDE_PYTHON)." -ForegroundColor Red
+        exit 1
+    }
+    $out | ForEach-Object { Write-Host $_ }
+    exit 0
+}
+
+if ($configCmd) {
+    $eff = Get-EffectiveSettings -PresetOverride $presetName
+    Write-Host "Конфигурация: $ConfigPath"
+    if ($null -ne $eff) {
+        Write-Host ("Пресет:    {0}" -f $eff.preset)
+        Write-Host ("Модель:    {0} (catalog: {1}, path: {2})" -f $eff.model, $(if ($eff.model_id) { $eff.model_id } else { "-" }), $(if ($eff.model_path) { $eff.model_path } else { "-" }))
+        Write-Host ("Движок:    {0}" -f $eff.engine)
+        Write-Host ("Сервер:    {0}" -f $eff.base_url)
+        Write-Host ("Контекст:  {0} (kv={1}, ctx_left={2})" -f $eff.context, $eff.kv_cache, $eff.ctx_left)
+        Write-Host ("Ризонинг:  {0} / {1} токенов" -f $eff.reasoning_effort, $eff.reasoning_budget)
+        Write-Host ("Таймер:    {0} мин (сворачивание за {1} мин)" -f $eff.minutes, $eff.warn_before)
+        Write-Host ("Автокоммит (--cycle): {0}" -f $(if ($eff.no_commit) { "выкл" } else { "вкл" }))
+    } else {
+        Write-Host "(эффективные настройки недоступны: нет Python или model_presets.py — показываю сырой конфиг)"
+        if (Test-Path -LiteralPath $ConfigPath) {
+            Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | Write-Host
+        } else {
+            Write-Host "(файл конфига отсутствует — будут использованы безопасные дефолты)"
+        }
+    }
+    if ($configShow) { exit 0 }
+
+    # Interactive quick-change: preset / model / context (Enter = keep current).
+    if ([Console]::IsInputRedirected) { exit 0 }
+    $curPreset = if ($null -ne $eff) { [string]$eff.preset } else { "" }
+    $curModel = if ($null -ne $eff) { [string]$eff.model } else { "" }
+    $curCtx = if ($null -ne $eff) { [string]$eff.context } else { "" }
+    $newPreset = (Read-Host "Пресет (Enter = оставить '$curPreset'; варианты: --presets)").Trim()
+    $newModel = (Read-Host "Модель (Enter = оставить '$curModel')").Trim()
+    $newCtx = (Read-Host "Контекст, токенов (Enter = оставить '$curCtx')").Trim()
+    if (-not $newPreset -and -not $newModel -and -not $newCtx) {
+        Write-Host "Изменений нет."
+        exit 0
+    }
+    $cfgObj = $null
+    if (Test-Path -LiteralPath $ConfigPath) {
+        try { $cfgObj = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $cfgObj = $null }
+    }
+    if ($null -eq $cfgObj) { $cfgObj = [PSCustomObject]@{ version = 2 } }
+    if ($newPreset) { $cfgObj | Add-Member -NotePropertyName "preset" -NotePropertyValue $newPreset -Force }
+    if ($newModel) { $cfgObj | Add-Member -NotePropertyName "model" -NotePropertyValue $newModel -Force }
+    if ($newCtx -match '^\d+$') { $cfgObj | Add-Member -NotePropertyName "context" -NotePropertyValue ([int]$newCtx) -Force }
+    $cfgDir = Split-Path -Parent $ConfigPath
+    if ($cfgDir -and -not (Test-Path -LiteralPath $cfgDir)) { New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null }
+    [System.IO.File]::WriteAllText($ConfigPath, ($cfgObj | ConvertTo-Json -Depth 10), (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "Конфиг сохранён: $ConfigPath" -ForegroundColor Green
+    exit 0
+}
+
+# ---------------------------------------------------------------------------
+# claude.exe check (only for actual runs)
+# ---------------------------------------------------------------------------
+
 $ClaudeCmd = Get-Command claude -ErrorAction SilentlyContinue
 if ($ClaudeCmd) {
     $ClaudeExe = $ClaudeCmd.Source
@@ -14,7 +208,6 @@ if (-not (Test-Path -LiteralPath $ClaudeExe)) {
 }
 
 $ClaudeDir = Join-Path $env:USERPROFILE ".claude"
-$ConfigPath = Join-Path $ClaudeDir "lclaude.json"
 $LocalSettings = Join-Path $ClaudeDir "lclaude-local.settings.json"
 $LocalMcpSettings = Join-Path $ClaudeDir "lclaude-local-mcp.settings.json"
 
@@ -36,29 +229,12 @@ if (Test-Path -LiteralPath $ConfigPath) {
     } catch {}
 }
 
-$mode = $null
-$cycleMode = $false
-$forwardArgs = @()
-
-for ($i = 0; $i -lt $args.Count; $i++) {
-    $a = $args[$i]
-    switch ($a) {
-        "--cycle"     { $cycleMode = $true }
-        "-c"          { $cycleMode = $true }
-        "--normal"    { if ($null -eq $mode) { $mode = "normal" } else { $forwardArgs += $a } }
-        "-n"          { if ($null -eq $mode) { $mode = "normal" } else { $forwardArgs += $a } }
-        "--local"     { if ($null -eq $mode) { $mode = "local" } else { $forwardArgs += $a } }
-        "-l"          { if ($null -eq $mode) { $mode = "local" } else { $forwardArgs += $a } }
-        "--local-mcp" { if ($null -eq $mode) { $mode = "local-mcp" } else { $forwardArgs += $a } }
-        "-lm"         { if ($null -eq $mode) { $mode = "local-mcp" } else { $forwardArgs += $a } }
-        default       { $forwardArgs += $a }
-    }
-}
-
 if ($cycleMode) {
     $cycleScript = Join-Path $PSScriptRoot "lclaude_cycle.ps1"
     $cycleParams = @{}
     if ($mode -in @("local", "local-mcp")) { $cycleParams["Mode"] = $mode }
+    if (-not [string]::IsNullOrWhiteSpace($presetName)) { $cycleParams["Preset"] = $presetName }
+    if ($noCommit) { $cycleParams["NoCommit"] = $true }
     for ($j = 0; $j -lt $forwardArgs.Count; $j++) {
         $k = $forwardArgs[$j]
         if ($k -eq "--minutes" -and ($j + 1) -lt $forwardArgs.Count) { $cycleParams["Minutes"] = [int]$forwardArgs[++$j] }
@@ -117,6 +293,16 @@ if ($mode -eq "normal") {
     & $ClaudeExe @forwardArgs
     exit $LASTEXITCODE
 }
+
+# Effective settings (preset > config > defaults) for env + startup summary.
+$effSettings = Get-EffectiveSettings -PresetOverride $presetName
+if ($null -ne $effSettings) {
+    if ($effSettings.base_url) { $BaseUrl = "$($effSettings.base_url)".TrimEnd("/") }
+    if ($effSettings.model) { $ModelName = "$($effSettings.model)" }
+}
+$activePreset = if ($null -ne $effSettings) { [string]$effSettings.preset } elseif ($presetName) { $presetName } else { "-" }
+$noCommitState = if ($noCommit) { "выкл (--no-commit)" } else { "вкл" }
+Write-ParamSummary -Profile $mode -Preset $activePreset -Model $ModelName -Url $BaseUrl -Eff $effSettings -NoCommitState $noCommitState
 
 $env:ANTHROPIC_BASE_URL = $BaseUrl
 $env:ANTHROPIC_AUTH_TOKEN = $AuthToken

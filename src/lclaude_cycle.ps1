@@ -1,8 +1,10 @@
 ﻿param(
     [string]$Mode = "",
+    [string]$Preset = "",
+    [switch]$NoCommit,
     [int]$Minutes = 0,
-    [int]$WarnBefore = 8,
-    [int]$CtxLeft = 24000,
+    [int]$WarnBefore = -1,
+    [int]$CtxLeft = -1,
     [int]$IdleTimeoutMin = 10,
     [int]$MaxCycles = -1,
     [int]$PauseSeconds = 8,
@@ -19,9 +21,14 @@ $ErrorActionPreference = "Continue"
 
 $ProjectDir = (Get-Location).Path
 $ClaudeDir = Join-Path $env:USERPROFILE ".claude"
-$ConfigPath = Join-Path $ClaudeDir "lclaude.json"
+if (-not [string]::IsNullOrWhiteSpace($env:LCLAUDE_CONFIG)) {
+    $ConfigPath = $env:LCLAUDE_CONFIG
+} else {
+    $ConfigPath = Join-Path $ClaudeDir "lclaude.json"
+}
 $HookScript = Join-Path $ClaudeDir "cycle_hook.py"
 $CycleSysPrompt = Join-Path $ClaudeDir "cycle_system_prompt.md"
+$PresetsScript = Join-Path $PSScriptRoot "model_presets.py"
 
 # Load universal config
 $BaseUrl = "http://127.0.0.1:8080"
@@ -29,16 +36,22 @@ $AuthToken = "basalt"
 $ModelName = "qwen4-35b-a3b"
 $PyExe = ""
 $Monochrome = $true
+$RawCfg = $null
 
 if (Test-Path -LiteralPath $ConfigPath) {
     try {
         $cfg = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $RawCfg = $cfg
         if ($cfg.base_url)   { $BaseUrl = "$($cfg.base_url)".TrimEnd("/") }
         if ($cfg.auth_token) { $AuthToken = "$($cfg.auth_token)" }
         if ($cfg.model)      { $ModelName = "$($cfg.model)" }
         if ($cfg.python_exe) { $PyExe = "$($cfg.python_exe)" }
         if ($null -ne $cfg.monochrome) { $Monochrome = [bool]$cfg.monochrome }
     } catch {}
+}
+
+function Write-Info([string]$text) {
+    if ($env:NO_COLOR -eq "1") { Write-Host $text } else { Write-Host $text -ForegroundColor Cyan }
 }
 
 $ClaudeCmd = Get-Command claude -ErrorAction SilentlyContinue
@@ -53,6 +66,11 @@ if (-not (Test-Path -LiteralPath $HookScript)) {
 }
 
 if ([string]::IsNullOrWhiteSpace($PyExe) -or -not (Test-Path -LiteralPath $PyExe)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:LCLAUDE_PYTHON) -and (Test-Path -LiteralPath $env:LCLAUDE_PYTHON)) {
+        $PyExe = $env:LCLAUDE_PYTHON
+    }
+}
+if ([string]::IsNullOrWhiteSpace($PyExe) -or -not (Test-Path -LiteralPath $PyExe)) {
     $pyCmd = Get-Command python -ErrorAction SilentlyContinue
     if ($pyCmd) { $PyExe = $pyCmd.Source }
 }
@@ -60,6 +78,31 @@ if ([string]::IsNullOrWhiteSpace($PyExe) -or -not (Test-Path -LiteralPath $PyExe
     Write-Host "Ошибка: Python не найден (укажите python_exe в $ConfigPath или добавьте python в PATH)." -ForegroundColor Red
     exit 1
 }
+
+# Effective settings via model_presets.py (single source of truth: CLI > preset > config > defaults).
+function Invoke-ResolveSettings {
+    param([string]$PresetOverride = "")
+    if (-not (Test-Path -LiteralPath $PresetsScript)) { return $null }
+    $pyArgs = @($PresetsScript, "--resolve", "--json", "--config", $ConfigPath)
+    if (-not [string]::IsNullOrWhiteSpace($PresetOverride)) { $pyArgs += @("--preset", $PresetOverride) }
+    try {
+        $out = & $PyExe @pyArgs 2>$null
+        if ($LASTEXITCODE -ne 0) { return $null }
+        $json = (@($out) -join "`n").Trim()
+        if (-not $json) { return $null }
+        return ($json | ConvertFrom-Json)
+    } catch { return $null }
+}
+$EffSettings = Invoke-ResolveSettings -PresetOverride $Preset
+if ($null -ne $EffSettings) {
+    if ($EffSettings.model) { $ModelName = "$($EffSettings.model)" }
+}
+
+# --no-commit flag or config field "no_commit" -> skip auto-commits
+if ($NoCommit) { $AutoCommit = $false }
+elseif ($null -ne $EffSettings -and $EffSettings.no_commit) { $AutoCommit = $false }
+elseif ($null -ne $RawCfg -and $RawCfg.no_commit) { $AutoCommit = $false }
+else { $AutoCommit = $true }
 
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host " lclaude --cycle | Автономный итерационный режим            " -ForegroundColor Cyan
@@ -74,9 +117,27 @@ if ([string]::IsNullOrWhiteSpace($Mode)) {
     $Mode = if ($mPick -eq "2") { "local-mcp" } else { "local" }
 }
 
+# Priority: explicit CLI (--minutes/--warn-before/--ctx-left) > --preset > config > safe defaults.
+$cfgHasMinutes = ($null -ne $RawCfg -and $null -ne $RawCfg.minutes)
+$cfgHasPreset = ($null -ne $RawCfg -and -not [string]::IsNullOrWhiteSpace("$($RawCfg.preset)"))
+
+if ($Minutes -le 0 -and $null -ne $EffSettings) { $Minutes = [int]$EffSettings.minutes }
+
 if ($Minutes -le 0) {
-    $ans = (Read-Host "Лимит времени на 1 цикл в минутах (сворачивание за $WarnBefore мин до конца) [60]").Trim()
-    $Minutes = if ($ans -match '^\d+$' -and [int]$ans -ge 2) { [int]$ans } else { 60 }
+    # v1-compatible interactive prompt only when nothing preset/config-driven is known.
+    if (-not $cfgHasMinutes -and -not $cfgHasPreset -and [string]::IsNullOrWhiteSpace($Preset)) {
+        $ans = (Read-Host "Лимит времени на 1 цикл в минутах (сворачивание за $WarnBefore мин до конца) [60]").Trim()
+        $Minutes = if ($ans -match '^\d+$' -and [int]$ans -ge 2) { [int]$ans } else { 60 }
+    } else {
+        $Minutes = 60
+    }
+}
+
+if ($WarnBefore -lt 0) {
+    $WarnBefore = if ($null -ne $EffSettings) { [int]$EffSettings.warn_before } else { 8 }
+}
+if ($CtxLeft -lt 0) {
+    $CtxLeft = if ($null -ne $EffSettings) { [int]$EffSettings.ctx_left } else { 24000 }
 }
 
 if ($MaxCycles -lt 0) {
@@ -190,7 +251,16 @@ function Stop-ProcessTree($Proc) {
     try { $Proc.WaitForExit(5000) | Out-Null } catch {}
 }
 
+$script:NoCommitLogged = $false
+
 function Invoke-GitCycleCommit([int]$CycleNum, [bool]$IsAllDone) {
+    if (-not $AutoCommit) {
+        if (-not $script:NoCommitLogged) {
+            $script:NoCommitLogged = $true
+            Write-CycleLog "--no-commit: автокоммит чекпоинтов пропущен — правки остаются для ручного ревью."
+        }
+        return
+    }
     $gitCmd = Get-Command git -ErrorAction SilentlyContinue
     if (-not $gitCmd) { return }
     try {
@@ -238,14 +308,23 @@ function Write-CycleLog([string]$msg) {
     Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
 }
 
+$activePresetName = if ($null -ne $EffSettings) { "$($EffSettings.preset)" } elseif (-not [string]::IsNullOrWhiteSpace($Preset)) { $Preset } else { "-" }
+$autoCommitText = if ($AutoCommit) { "вкл" } else { "выкл (--no-commit)" }
+
 Write-Host ""
 Write-Host "Параметры цикла:" -ForegroundColor Green
-Write-Host "  Сервер:         $BaseUrl | Модель: $ModelName | Профиль: $Mode"
-Write-Host "  Таймер:         $Minutes мин (сворачивание на $WarnAtMin мин = за $WarnBefore мин до конца, жёсткий килл: $HardTimeoutMin мин)"
-Write-Host "  Контекст:       сворачивание при остатке <= $CtxLeft токенов (Basalt-Ada /slots)"
-Write-Host "  Антизависание:  перезапуск цикла при простое >= $IdleTimeoutMin мин"
-Write-Host "  Сворачивание:   POST /v1/reasoning -> low / 2000 токенов -> memory.md -> новый цикл"
-Write-Host "  Макс. циклов:   $(if ($MaxCycles -eq 0) { 'бесконечно' } else { $MaxCycles }) | Лог: $LogFile"
+Write-Info "  Сервер:         $BaseUrl | Модель: $ModelName | Профиль: $Mode | Пресет: $activePresetName"
+Write-Info "  Таймер:         $Minutes мин (сворачивание на $WarnAtMin мин = за $WarnBefore мин до конца, жёсткий килл: $HardTimeoutMin мин)"
+if ($null -ne $EffSettings) {
+    Write-Info ("  Контекст:       {0} (kv={1}) | сворачивание при остатке <= {2} токенов (Basalt /slots)" -f $EffSettings.context, $EffSettings.kv_cache, $CtxLeft)
+    Write-Info ("  Ризонинг:        {0} / {1} токенов" -f $(if ($EffSettings.reasoning_effort) { $EffSettings.reasoning_effort } else { "-" }), $(if ($EffSettings.reasoning_budget) { $EffSettings.reasoning_budget } else { "-" }))
+} else {
+    Write-Info "  Контекст:       сворачивание при остатке <= $CtxLeft токенов (Basalt /slots)"
+}
+Write-Info "  Антизависание:  перезапуск цикла при простое >= $IdleTimeoutMin мин"
+Write-Info "  Сворачивание:   POST /v1/reasoning -> low / 2000 токенов -> memory.md -> новый цикл"
+Write-Info "  Автокоммит:     $autoCommitText"
+Write-Info "  Макс. циклов:   $(if ($MaxCycles -eq 0) { 'бесконечно' } else { $MaxCycles }) | Лог: $LogFile"
 Write-Host "  Остановка:      Ctrl+C в этом окне" -ForegroundColor Yellow
 Write-Host ""
 
