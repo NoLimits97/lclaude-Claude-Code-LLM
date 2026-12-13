@@ -4,10 +4,16 @@
 
 > [!IMPORTANT]
 > **Проверенный стенд и ограничения тестирования**
-> Надстройка разрабатывалась и тестировалась **исключительно** в следующей связке:
+> Надстройка разрабатывалась и тестировалась на двух проверенных связках:
+>
+> **Стенд 1 (авторский, основной):**
 > - **Движок:** `Basalt-Ada` (Ada `sm_89`, с локальным патчем эндпоинта `POST /v1/reasoning` и приоритетом серверного `--reasoning-budget-tokens`).
 > - **Модель:** `Qwen4-35B-A3B` (`unsloth/Qwen4-35B-A3B-GGUF`, квантизация **`UD-IQ3_XXS`**, перепакованная в `.basalt` + драфтер `DFlash2`, KV-кэш `k8v4`).
 > - **Окружение:** Windows 11, RTX 4070 Laptop 8 ГБ VRAM, 16 ГБ RAM, Claude Code CLI `v2.1.316–v2.1.341`.
+>
+> **Стенд 2 (дополнительная проверка):**
+> - **Связка:** `Basalt-Ada` + `Qwen4-35B-A3B-UD-Q4_K_XL.basalt`.
+> - **Окружение:** Windows 11, RTX 4060 Ti 8 ГБ VRAM, 64 ГБ RAM.
 >
 > **Другие модели и другие движки инференса (`llama.cpp`, `Strata`, `LM Studio`, `Ollama`, `vLLM` и т. д.) НЕ тестировались.** Базовый профиль `lclaude` и таймер в `--cycle` в теории должны работать с любым сервером, поддерживающим Anthropic `/v1/messages`, но на практике это не проверялось. Контроль остатка контекста (`GET /slots`) и живое снижение ризонинга (`POST /v1/reasoning`) работают только с пропатченным `Basalt-Ada`.
 
@@ -16,17 +22,24 @@
 ## Быстрая установка (Windows)
 
 ### Требования
-- Установленный **Claude Code CLI** (`claude` в `PATH` или `%USERPROFILE%\.local\bin\claude.exe`)
+- **Claude Code CLI** (`claude` в `PATH` или `%USERPROFILE%\.local\bin\claude.exe`) — если он не установлен, мастер `install.bat` предложит поставить его автоматически: официальным PowerShell-установщиком (`irm https://claude.ai/install.ps1 | iex`, без Node.js и прав администратора) либо через `winget install Anthropic.ClaudeCode`
 - **Python 3.10+** (только стандартная библиотека, без `pip install`)
-- Локальный сервер модели (проверено на `Basalt-Ada` + `Qwen4-35B-A3B UD-IQ3_XXS`)
+- Локальный сервер модели (проверено на `Basalt-Ada` + `Qwen4-35B-A3B UD-IQ3_XXS`; установщик умеет скачать движок и модель сам)
 
 ### Установка из ZIP-релиза
-1. Скачайте `lclaude-cycle-v1.0.zip` со страницы **[Releases](https://github.com/NoLimits97/lclaude-Claude-Code-LLM-/releases)** и распакуйте в любую папку.
+1. Скачайте `lclaude-cycle-v1.0.zip` со страницы **[Releases](https://github.com/NoLimits97/lclaude-Claude-Code-LLM/releases)** и распакуйте в любую папку.
 2. Запустите **`install.bat`** (двойным кликом или из терминала).
-3. Подтвердите URL сервера (`http://127.0.0.1:8080`), имя модели (`qwen4-35b-a3b`), монохромную тему (`NO_COLOR=1`) и при желании путь к `.bat` запуска вашего сервера.
+3. Ответьте **Да/Нет** на несколько вопросов мастера (Enter = принять дефолт):
+   - Если Claude Code CLI не найден — мастер предложит установить его автоматически: `[1]` официальный установщик PowerShell (`irm https://claude.ai/install.ps1 | iex`, рекомендуется), `[2]` `winget install Anthropic.ClaudeCode` или `[3]` пропустить (тогда печатается инструкция ручной установки). В неинтерактивном режиме CLI ставится только по явному флагу `--install-claude native|winget`.
+   - Установщик определяет ваш GPU (`nvidia-smi`) и предлагает подходящий движок **Basalt**: `Basalt-Ada` (RTX 40-series), `Basalt` (RTX 50-series, Blackwell) или `Basalt-Ampere` (RTX 30-series). Если `basalt.exe` не найден — можно скачать его автоматически с GitHub, указать существующий путь или пропустить.
+   - Выберите модель из каталога: готовые `.basalt`-паки **`Qwen4-35B-A3B`** (8/12/16 ГБ VRAM, NVFP4) и **`Qwen3.8-Flash-Next`** (UD-IQ2_XS / UD-IQ3_XXS / UD-IQ4_XS / NVFP4-DQ6_K), свой локальный файл, свою ссылку/ID с Hugging Face или пропуск.
+   - Подтвердите параметры цикла (пресет), URL сервера (`http://127.0.0.1:8080`), имя модели, монохромную тему (`NO_COLOR=1`) и путь к `.bat` запуска сервера.
+   - При наличии `basalt.exe` и модели установщик предложит сгенерировать готовый **`start_basalt.bat`** (с флагами активного пресета: `--max-context`, `--kv`, `--reasoning-effort`, `--reasoning-budget-tokens`, а также всегда присутствующий `--fit-max-tokens` — он не даёт `Basalt-Ada` отбивать запросы Claude Code с `max_tokens=32000` на контекстах 45k–64k).
 4. Откройте новое окно терминала и запускайте **`lclaude`** или **`lclaude --cycle`**.
 
-> Установщик **не изменяет** ваш существующий `%USERPROFILE%\.claude\settings.json`. Для удаления достаточно запустить **`uninstall.bat`**.
+Для автоматизации и тестов у установщика есть флаги: `--non-interactive` (только дефолты), `--yes`, `--preset <name>`, `--model <catalog_id>`, `--engine <engine_id>`, `--basalt-exe <path>`, `--skip-download`, `--skip-claude-install`, `--install-claude <native|winget>`, `--install-dir <path>`, `--no-path`.
+
+> Установщик **не изменяет** ваш существующий `%USERPROFILE%\.claude\settings.json`. Для удаления достаточно запустить **`uninstall.bat`** (скачанные движок и тяжёлые модели без явного подтверждения не удаляются).
 
 ### Опциональный патч для `Basalt-Ada` (живое переключение ризонинга `POST /v1/reasoning`)
 Чтобы хук `--cycle` умел мгновенно снижать ризонинг до `low / 2000` токенов перед записью `memory.md` без перезапуска модели, примените патч в корне репозитория `Basalt-Ada`:
@@ -37,9 +50,17 @@ git apply patches\basalt-ada-reasoning.patch
 ### Содержимое архива
 ```text
 lclaude-cycle/
-├── install.bat / install.py   # Интерактивный установщик (добавляет ~/.local/bin в PATH)
+├── install.bat / install.py   # Мастер «Да/Нет»: PATH, движок Basalt, модели, start_basalt.bat
 ├── uninstall.bat              # Удаление файлов lclaude без правки settings.json
-├── src/                       # lclaude.cmd, lclaude.ps1, lclaude_cycle.ps1, cycle_hook.py, cycle_system_prompt.md
+├── src/
+│   ├── lclaude.cmd            # Точка входа lclaude
+│   ├── lclaude.ps1            # Меню профилей + флаги --presets/--models/--config/--preset/--no-commit
+│   ├── lclaude_cycle.ps1      # Автономный цикл (--cycle) с пресетами и --no-commit
+│   ├── model_presets.py       # Пресеты, каталог моделей/движков Basalt, детектор GPU, конфиг
+│   ├── basalt_setup.py        # Поиск/скачивание Basalt и .basalt-паков, генератор start_basalt.bat
+│   ├── cycle_hook.py          # Хуки SessionStart/PostToolUse/Stop
+│   └── cycle_system_prompt.md # Системный промпт автономного цикла
+├── tests/                     # Юнит- и интеграционные тесты (unittest, stdlib only)
 ├── examples/                  # Готовые шаблоны SPEC.example.md и cycle_prompt.example.txt
 ├── patches/                   # Патч basalt-ada-reasoning.patch (POST /v1/reasoning + приоритет budget)
 ├── assets/                    # Скриншоты для README
@@ -123,6 +144,35 @@ lclaude -l         # Сразу локальный Qwen4 (6 инструмент
 lclaude -lm        # Сразу локальный Qwen4 + проектные MCP
 ```
 
+### Пресеты, модели и конфигурация
+```powershell
+lclaude --presets          # Таблица пресетов (контекст, kv, effort, budget, ctx_left, минуты)
+lclaude --models           # Каталог готовых .basalt-паков (Qwen4-35B-A3B, Qwen3.8-Flash-Next, размеры)
+lclaude --config           # Интерактивная смена пресета / модели / контекста
+lclaude --config --show    # Неинтерактивный вывод текущей конфигурации
+lclaude -l --preset deep_debug    # Запуск с конкретным пресетом
+```
+
+| Флаг | Назначение |
+|---|---|
+| `--preset <name>` | Активный пресет параметров цикла (см. таблицу ниже) |
+| `--presets` | Таблица всех пресетов |
+| `--models` | Таблица каталога моделей (HF-репозитории, размеры, VRAM) |
+| `--config` / `--config --show` | Смена / показ текущей конфигурации (`~/.claude/lclaude.json`) |
+| `--no-commit` | В `--cycle` отключить автоматические git-коммиты чекпоинтов |
+
+#### Встроенные пресеты
+
+| Пресет | Контекст | `kv` | `effort` / `budget` | `--minutes` | `--warn-before` | `ctx_left` |
+|---|---|---|---|---|---|---|
+| `low_vram` | 32 768 | `k8v4` | `low` / 2 000 | 25 | 6 | 8 192 |
+| `coding_fast` | 65 536 | `k8v4` | `low` / 2 500 | 30 | 8 | 16 384 |
+| `coding_balanced` (по умолчанию) | 100 000 | `k8v4` | `low` / 3 500 | 35 | 8 | 24 000 |
+| `deep_debug` | 65 536 | `k8v4` | `medium` / 8 000 | 45 | 8 | 16 384 |
+| `max_context` | 165 000 | `k8v4` | `low` / 2 500 | 30 | 8 | 24 000 |
+
+Приоритет параметров: явные CLI-флаги (`--minutes`, `--warn-before`, `--ctx-left`, …) > `--preset` > сохранённый конфиг > безопасные дефолты.
+
 ### Автономный цикл (`--cycle`)
 ```powershell
 # Интерактивный запуск в текущей папке (сам найдёт cycle_prompt.txt, если он есть)
@@ -145,6 +195,10 @@ lclaude --cycle -lm --minutes 45 --max-cycles 5 --prompt "Рефакторинг
 | `--pause N` | `8` | Пауза в секундах между циклами |
 | `--prompt "..."` | — | Текст задачи напрямую |
 | `--prompt-file path` | автопоиск `cycle_prompt.txt` | Путь к файлу с инструкцией цикла |
+| `--preset <name>` | конфиг / нет | Пресет параметров цикла (контекст, ризонинг, таймер) |
+| `--no-commit` | автокоммит вкл | Не делать автоматические git-коммиты чекпоинтов |
+
+Если не задан ни `--preset`, ни конфиг — действуют значения из таблицы выше (`--minutes` спросится, Enter = 60).
 
 ---
 
@@ -286,13 +340,18 @@ lclaude --cycle -lm --minutes 45 --max-cycles 5 --prompt "Рефакторинг
 
 ---
 
-## 9. Рекомендуемые пресеты параметров
+## 9. Выбор пресета под тип задачи
 
-| Тип задачи | Контекст сервера | `effort` / `budget` | `--minutes` | `--ctx-left` |
-|---|---|---|---|---|
-| **Кодинг по чёткому поэтапному `SPEC.md`** | `65k–165k` | `low` / `2300–4000` | `25–35` | `20000–24000` |
-| **Сложный дебаг / реверс / архитектура** | `65k–100k` | `medium` / `8000–12000` | `45–60` | `20000–24000` |
-| **Маленький контекст (45k, экономия VRAM)** | `45k` | `low` / `2500` | `20–30` | `15000` |
+Полная таблица всех встроенных пресетов (контекст, `kv`, `effort`/`budget`, `--minutes`, `--warn-before`, `ctx_left`) — в разделе 4 («Встроенные пресеты»); здесь только быстрый выбор:
+
+| Тип задачи | Рекомендуемый пресет |
+|---|---|
+| **Кодинг по чёткому поэтапному `SPEC.md`** | `coding_fast` (64k) или `coding_balanced` (100k, по умолчанию) |
+| **Сложный дебаг / реверс / архитектура** | `deep_debug` (`medium`-ризонинг, бюджет 8 000, 45 мин/цикл) |
+| **Малая VRAM / RAM, короткий контекст** | `low_vram` (32k, быстрый сворачивайт за 25 мин) |
+| **Максимальный контекст (нужна большая RAM)** | `max_context` (165k) |
+
+Конкретные значения любого пресета можно переопределить CLI-флагами (`--minutes`, `--warn-before`, `--ctx-left`) или интерактивно через `lclaude --config`.
 
 ---
 
