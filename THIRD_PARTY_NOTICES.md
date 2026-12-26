@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-This project (`lclaude-cycle`) is licensed under the MIT License (see [LICENSE](LICENSE)).
+This project (`lmclaude-cycle`) is licensed under the MIT License (see [LICENSE](LICENSE)).
 
 It includes adapted components from the following open-source project:
 

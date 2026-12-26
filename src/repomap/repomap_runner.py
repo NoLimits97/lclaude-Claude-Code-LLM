@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-RepoMap runner for `lclaude --cycle` (v1.1).
+RepoMap runner for `lmclaude` (v1.3 — interactive & `--cycle`).
 
 Engine resolution:
   1. Primary: vendored Aider RepoMap (`aider_repomap.py`, Apache-2.0,
@@ -8,7 +8,7 @@ Engine resolution:
      queries + Personalized PageRank when `tree-sitter-language-pack`,
      `grep-ast`, `networkx`, and `diskcache` are installed.
   2. Fallback: zero-dependency Python stdlib AST/regex signature extractor
-     (so `lclaude --cycle` works even on a bare Python 3.10+ install).
+     (so `lmclaude --cycle` works even on a bare Python 3.10+ install).
 
 Tag caches are always written outside the target repository (into `%TEMP%`).
 """
@@ -61,6 +61,7 @@ SKIP_DIRS = {
     ".idea",
     ".vscode",
     ".claude",
+    ".claude-local",
     ".lmclaude",
     "build",
     "dist",
@@ -114,7 +115,7 @@ class SilentIO:
 
     def read_text(self, filename: str) -> str | None:
         try:
-            return Path(filename).read_text(encoding="utf-8", errors="replace")
+            return Path(filename).read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
             return None
 
@@ -199,12 +200,87 @@ def _is_code_file(path: Path) -> bool:
         return False
 
 
+_TODO_CHECKBOX_RE = re.compile(r"^(\s*(?:[-*+]|\d+[.)])\s*)\[([ xX~])\]\s*(.*)$")
+_MEMORY_MENTIONS_MAX_CHARS = 4096
+
+
+def _git_toplevel(root: Path) -> Path | None:
+    """Return resolved git repository top-level if `root` is inside a git work tree."""
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3,
+        )
+        if res.returncode == 0:
+            top_raw = (res.stdout or "").strip()
+            if top_raw:
+                top = Path(top_raw).resolve()
+                if top.is_dir():
+                    return top
+    except Exception:
+        pass
+    return None
+
+
+def _read_tail(path: Path, max_chars: int = _MEMORY_MENTIONS_MAX_CHARS) -> str:
+    try:
+        txt = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    if max_chars > 0 and len(txt) > max_chars:
+        txt = txt[-max_chars:]
+        first_nl = txt.find("\n")
+        if 0 <= first_nl < max_chars // 2:
+            txt = txt[first_nl + 1 :]
+    return txt
+
+
+def _extract_open_todo_text(todo_path: Path, max_chars: int = 4096) -> str:
+    """Extract only open `[ ]` and in-progress `[~]` tasks from TODO.md for PageRank focus."""
+    try:
+        raw = todo_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    out: list[str] = []
+    has_checkboxes = False
+    capturing = False
+    parent_indent = 0
+    for line in raw.splitlines():
+        cm = _TODO_CHECKBOX_RE.match(line)
+        if cm:
+            has_checkboxes = True
+            state = cm.group(2).lower()
+            if state == "x":
+                capturing = False
+                continue
+            out.append(line.rstrip())
+            capturing = True
+            parent_indent = len(line) - len(line.lstrip(" \t"))
+            continue
+        if capturing:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                capturing = False
+            else:
+                cur_indent = len(line) - len(line.lstrip(" \t"))
+                if cur_indent > parent_indent:
+                    out.append(line.rstrip())
+                else:
+                    capturing = False
+    txt = "\n".join(out) if has_checkboxes else raw
+    return txt[:max_chars] if max_chars > 0 and len(txt) > max_chars else txt
+
+
 def collect_project_files(root: Path) -> list[str]:
     files: list[str] = []
     seen: set[str] = set()
 
     used_git = False
-    if (root / ".git").exists():
+    if _git_toplevel(root) is not None:
         try:
             res = subprocess.run(
                 ["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard"],
@@ -258,6 +334,7 @@ def extract_mentions(
     candidate_files: list[str],
     memory_path: Path | None,
     spec_path: Path | None,
+    todo_path: Path | None = None,
 ) -> tuple[set[str], set[str]]:
     rel_map: dict[str, str] = {}
     base_map: dict[str, list[str]] = {}
@@ -291,29 +368,43 @@ def extract_mentions(
             if len(ident) >= 4:
                 mentioned_idents.add(ident)
 
-    # Prefer active task prompt mentions when cycle_prompt.txt names target files
-    prompt_path = root / "cycle_prompt.txt"
-    if prompt_path.is_file():
+    # Prefer active task prompt mentions (check `.lmclaude/cycle_prompt.txt` before root `cycle_prompt.txt`)
+    for prompt_cand in (root / ".lmclaude" / "cycle_prompt.txt", root / "cycle_prompt.txt"):
+        if prompt_cand.is_file():
+            try:
+                _scan_text(prompt_cand.read_text(encoding="utf-8", errors="replace"), collect_fnames=True)
+            except OSError:
+                pass
+            break
+
+    have_focused_prompt_files = len(mentioned_fnames) >= 2
+
+    # Open/in-progress tasks from TODO.md boost active target files & symbols
+    if todo_path and todo_path.is_file():
+        todo_txt = _extract_open_todo_text(todo_path)
+        if todo_txt:
+            _scan_text(todo_txt, collect_fnames=not have_focused_prompt_files)
+
+    # Only scan recent tail of memory.md so legacy large memory files don't dilute PageRank
+    if memory_path and memory_path.is_file():
+        mem_tail = _read_tail(memory_path, max_chars=_MEMORY_MENTIONS_MAX_CHARS)
+        if mem_tail:
+            _scan_text(mem_tail, collect_fnames=not have_focused_prompt_files)
+
+    if spec_path and spec_path.is_file():
         try:
-            _scan_text(prompt_path.read_text(encoding="utf-8", errors="replace"), collect_fnames=True)
+            _scan_text(
+                spec_path.read_text(encoding="utf-8", errors="replace"),
+                collect_fnames=not have_focused_prompt_files,
+            )
         except OSError:
             pass
 
-    have_focused_prompt_files = len(mentioned_fnames) >= 2
-    for p in (memory_path, spec_path):
-        if p and p.is_file():
-            try:
-                _scan_text(
-                    p.read_text(encoding="utf-8", errors="replace"),
-                    collect_fnames=not have_focused_prompt_files,
-                )
-            except OSError:
-                pass
-
-    if (root / ".git").exists():
+    git_top = _git_toplevel(root)
+    if git_top is not None:
         try:
             res = subprocess.run(
-                ["git", "-C", str(root), "status", "--porcelain"],
+                ["git", "-C", str(root), "status", "--porcelain", "--", "."],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -323,7 +414,15 @@ def extract_mentions(
             if res.returncode == 0:
                 for line in res.stdout.splitlines():
                     if len(line) > 3:
-                        rel = line[3:].strip().strip('"').replace("\\", "/").lower()
+                        raw_rel = line[3:].strip()
+                        if " -> " in raw_rel:
+                            raw_rel = raw_rel.split(" -> ", 1)[1].strip()
+                        raw_rel = raw_rel.strip('"')
+                        try:
+                            full = (git_top / raw_rel).resolve()
+                            rel = os.path.relpath(full, root).replace("\\", "/").lower()
+                        except ValueError:
+                            rel = raw_rel.replace("\\", "/").lower()
                         if rel in rel_map:
                             mentioned_fnames.add(rel_map[rel])
         except Exception:
@@ -335,7 +434,7 @@ def extract_mentions(
 def _fallback_extract_signatures(path: Path) -> list[str]:
     """Zero-dependency signature extractor (Python AST + C/C++/JS/TS/Go/Rust regex)."""
     try:
-        src = path.read_text(encoding="utf-8", errors="replace")
+        src = path.read_text(encoding="utf-8-sig", errors="replace")
     except OSError:
         return []
 
@@ -413,10 +512,11 @@ def build_fallback_repomap(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate RepoMap for lclaude --cycle.")
+    parser = argparse.ArgumentParser(description="Generate RepoMap for lmclaude.")
     parser.add_argument("--root", required=True, help="Project root directory")
-    parser.add_argument("--tokens", type=int, default=1400, help="Target RepoMap token budget")
+    parser.add_argument("--tokens", type=int, default=4000, help="Target RepoMap token budget")
     parser.add_argument("--memory", default="", help="Path to memory.md")
+    parser.add_argument("--todo", default="", help="Path to TODO.md")
     parser.add_argument("--spec", default="", help="Path to SPEC.md")
     parser.add_argument("--cache-dir", default="", help="External cache base directory")
     parser.add_argument("--stats-file", default="", help="Optional JSONL stats output path")
@@ -434,10 +534,23 @@ def main() -> int:
             _append_stats(args.stats_file, root, 0, 0, time.perf_counter() - t0, "none")
         return 0
 
-    memory_path = Path(args.memory) if args.memory else (root / "memory.md")
+    if args.memory:
+        memory_path = Path(args.memory)
+    elif (root / ".lmclaude" / "memory.md").is_file():
+        memory_path = root / ".lmclaude" / "memory.md"
+    else:
+        memory_path = root / "memory.md"
+
+    if args.todo:
+        todo_path = Path(args.todo)
+    elif (root / ".lmclaude" / "TODO.md").is_file():
+        todo_path = root / ".lmclaude" / "TODO.md"
+    else:
+        todo_path = root / "TODO.md"
+
     spec_path = Path(args.spec) if args.spec else (root / "SPEC.md")
     mentioned_fnames, mentioned_idents = extract_mentions(
-        root, candidate_files, memory_path, spec_path
+        root, candidate_files, memory_path, spec_path, todo_path=todo_path
     )
 
     engine = "stdlib-fallback"
@@ -449,7 +562,7 @@ def main() -> int:
         cache_base = (
             Path(args.cache_dir)
             if args.cache_dir
-            else (Path(os.environ.get("TEMP", ".")) / "lclaude_repomap_cache")
+            else (Path(os.environ.get("TEMP", ".")) / "lmclaude_repomap_cache")
         )
         cache_path = cache_base / f"tags_v4_{root_hash}"
 

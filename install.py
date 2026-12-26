@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Interactive installer for lclaude + lclaude --cycle (Windows).
+Interactive installer for lmclaude + lmclaude --cycle (Windows).
 Uses Python 3 stdlib only. Does NOT modify your existing ~/.claude/settings.json.
 """
 
@@ -21,7 +21,7 @@ SRC_DIR = PKG_DIR / "src"
 
 def detect_existing_mcp_servers(home: Path) -> list[str]:
     names: set[str] = set()
-    for path in (home / ".claude.json", home / ".claude" / "settings.json"):
+    for path in (home / ".claude.json", home / "settings.json"):
         if not path.is_file():
             continue
         try:
@@ -71,7 +71,7 @@ def write_crlf_ascii(src: Path, dst: Path) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Установщик lclaude + lclaude --cycle")
+    parser = argparse.ArgumentParser(description="Установщик lmclaude + lmclaude --cycle")
     parser.add_argument("--defaults", action="store_true", help="Установить с параметрами по умолчанию без вопросов")
     parser.add_argument("--target-home", default=None, help="Альтернативная домашняя папка (для тестирования)")
     parser.add_argument("--no-path", action="store_true", help="Не менять User PATH в реестре")
@@ -79,10 +79,17 @@ def main() -> int:
 
     home = Path(args.target_home).resolve() if args.target_home else Path.home()
     bin_dir = home / ".local" / "bin"
-    claude_dir = home / ".claude"
+    profile_dir = home / ".claude-local"
+    claude_dir = profile_dir / "lmclaude"
+    if any((bin_dir / name).exists() for name in ("lclaude.cmd", "lclaude.ps1", "lclaude_cycle.ps1")):
+        print("Сначала запустите uninstall.bat из старого пакета lclaude, затем install.bat из lmclaude.")
+        return 1
+    if (bin_dir / "lmclaude.ps1").exists() and (profile_dir / "remote" / "qwen-remote.json").exists():
+        print("Уже установлен удалённый клиент lmclaude. Используйте отдельный профиль Windows.")
+        return 1
 
     print("============================================================")
-    print(" Установщик lclaude + lclaude --cycle (Windows)             ")
+    print(" Установщик lmclaude + lmclaude --cycle (Windows)             ")
     print("============================================================")
     print()
 
@@ -93,13 +100,13 @@ def main() -> int:
         print(f"[OK] Найден Claude Code CLI: {claude_path}")
     else:
         print("[!] Claude Code CLI (claude) не найден в PATH.")
-        print("    Установщик продолжит, но для работы lclaude нужен установленный Claude Code.")
+        print("    Установщик продолжит, но для работы lmclaude нужен установленный Claude Code.")
 
     print(f"[OK] Python: {sys.executable} ({sys.version.split()[0]})")
     print()
 
     existing: dict[str, Any] = {}
-    cfg_path = claude_dir / "lclaude.json"
+    cfg_path = claude_dir / "lmclaude.json"
     if cfg_path.is_file():
         try:
             existing = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -131,8 +138,9 @@ def main() -> int:
     bin_dir.mkdir(parents=True, exist_ok=True)
     claude_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Save universal lclaude.json
+    # 1. Save universal lmclaude.json
     cfg = {
+        **existing,
         "base_url": base_url,
         "auth_token": auth_token,
         "model": model,
@@ -142,8 +150,8 @@ def main() -> int:
     }
     cfg_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    # 2. Create lclaude profile settings (never touches ~/.claude/settings.json)
-    mcp_names = detect_existing_mcp_servers(home)
+    # 2. Create lmclaude profile settings (never touches ~/.claude/settings.json)
+    mcp_names = detect_existing_mcp_servers(profile_dir)
     common_env: dict[str, str] = {
         "ANTHROPIC_BASE_URL": base_url,
         "ANTHROPIC_AUTH_TOKEN": auth_token,
@@ -180,18 +188,21 @@ def main() -> int:
         },
     }
 
-    (claude_dir / "lclaude-local.settings.json").write_text(
+    (claude_dir / "lmclaude-local.settings.json").write_text(
         json.dumps(local_settings, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
-    (claude_dir / "lclaude-local-mcp.settings.json").write_text(
+    (claude_dir / "lmclaude-local-mcp.settings.json").write_text(
         json.dumps(local_mcp_settings, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
 
     # 3. Copy runtime files + vendored RepoMap (Aider-based, Apache-2.0)
+    shutil.copy2(SRC_DIR / "context_builder.py", claude_dir / "context_builder.py")
+    shutil.copy2(SRC_DIR / "session_hook.py", claude_dir / "session_hook.py")
     shutil.copy2(SRC_DIR / "cycle_hook.py", claude_dir / "cycle_hook.py")
     shutil.copy2(SRC_DIR / "cycle_system_prompt.md", claude_dir / "cycle_system_prompt.md")
+    write_utf8_bom(SRC_DIR / "lmclaude_init.ps1", claude_dir / "lmclaude_init.ps1")
     repomap_src = SRC_DIR / "repomap"
-    repomap_dst = claude_dir / "lclaude_repomap"
+    repomap_dst = claude_dir / "lmclaude_repomap"
     if repomap_src.is_dir():
         if repomap_dst.exists():
             # Preserve optional .venv if user already installed Tree-sitter deps there
@@ -209,19 +220,19 @@ def main() -> int:
                 shutil.copytree(item, dst_item, dirs_exist_ok=True)
             else:
                 shutil.copy2(item, dst_item)
-    write_utf8_bom(SRC_DIR / "lclaude.ps1", bin_dir / "lclaude.ps1")
-    write_utf8_bom(SRC_DIR / "lclaude_cycle.ps1", bin_dir / "lclaude_cycle.ps1")
-    write_crlf_ascii(SRC_DIR / "lclaude.cmd", bin_dir / "lclaude.cmd")
+    write_utf8_bom(SRC_DIR / "lmclaude.ps1", bin_dir / "lmclaude.ps1")
+    write_utf8_bom(SRC_DIR / "lmclaude_cycle.ps1", bin_dir / "lmclaude_cycle.ps1")
+    write_crlf_ascii(SRC_DIR / "lmclaude.cmd", bin_dir / "lmclaude.cmd")
 
     path_added = False if args.no_path else ensure_user_path(bin_dir)
 
     print()
     print("============================================================")
-    print(" Установка lclaude завершена!                               ")
+    print(" Установка lmclaude завершена!                               ")
     print("============================================================")
     print(f" Команды установлены в: {bin_dir}")
     print(f" Профили и хуки в:      {claude_dir}")
-    print(f" Aider RepoMap в:       {claude_dir / 'lclaude_repomap'}")
+    print(f" Aider RepoMap в:       {claude_dir / 'lmclaude_repomap'}")
     print(f" Сервер / модель:       {base_url} / {model}")
     print(f" Монохром (NO_COLOR):   {'ВКЛ' if monochrome else 'ВЫКЛ'}")
     if mcp_names:
@@ -230,13 +241,13 @@ def main() -> int:
         print(f" Добавлено в PATH:      {bin_dir} (откройте новое окно терминала)")
     print()
     print(" Опционально — полный Tree-sitter + PageRank для RepoMap (иначе работает встроенный stdlib-режим):")
-    print(f"   uv venv \"{claude_dir / 'lclaude_repomap' / '.venv'}\"")
-    print(f"   uv pip install --python \"{claude_dir / 'lclaude_repomap' / '.venv' / 'Scripts' / 'python.exe'}\" -r \"{claude_dir / 'lclaude_repomap' / 'requirements-repomap.txt'}\"")
+    print(f"   uv venv \"{claude_dir / 'lmclaude_repomap' / '.venv'}\"")
+    print(f"   uv pip install --python \"{claude_dir / 'lmclaude_repomap' / '.venv' / 'Scripts' / 'python.exe'}\" -r \"{claude_dir / 'lmclaude_repomap' / 'requirements-repomap.txt'}\"")
     print()
     print(" Команды (в любом новом окне терминала):")
-    print("   lclaude          — выбор профиля ([1] обычный / [2] локальный / [3] конструктор)")
-    print("   lclaude -l       — сразу локальный профиль (6 инструментов, acceptEdits, MCP выкл.)")
-    print("   lclaude --cycle  — автономный многоцикловый режим в текущей папке (с RepoMap и авто-init)")
+    print("   lmclaude          — выбор профиля ([1] обычный / [2] локальный / [3] конструктор)")
+    print("   lmclaude -l       — локальный профиль (.lmclaude/ память + RepoMap + 6 инструментов)")
+    print("   lmclaude --cycle  — автономный многоцикловый режим в текущей папке (.lmclaude/ + RepoMap)")
     print("============================================================")
     return 0
 

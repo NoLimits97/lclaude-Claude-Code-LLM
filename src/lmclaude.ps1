@@ -9,14 +9,15 @@ if ($ClaudeCmd) {
 }
 
 if (-not (Test-Path -LiteralPath $ClaudeExe)) {
-    Write-Host "Ошибка: Claude Code CLI (claude) не найден. Установите Claude Code перед использованием lclaude." -ForegroundColor Red
+    Write-Host "Ошибка: Claude Code CLI (claude) не найден. Установите Claude Code перед использованием lmclaude." -ForegroundColor Red
     exit 1
 }
 
-$ClaudeDir = Join-Path $env:USERPROFILE ".claude"
-$ConfigPath = Join-Path $ClaudeDir "lclaude.json"
-$LocalSettings = Join-Path $ClaudeDir "lclaude-local.settings.json"
-$LocalMcpSettings = Join-Path $ClaudeDir "lclaude-local-mcp.settings.json"
+$ProfileDir = Join-Path $env:USERPROFILE ".claude-local"
+$ClaudeDir = Join-Path $ProfileDir "lmclaude"
+$ConfigPath = Join-Path $ClaudeDir "lmclaude.json"
+$LocalSettings = Join-Path $ClaudeDir "lmclaude-local.settings.json"
+$LocalMcpSettings = Join-Path $ClaudeDir "lmclaude-local-mcp.settings.json"
 
 # Load universal user config (falls back to safe defaults if missing)
 $BaseUrl = "http://127.0.0.1:8080"
@@ -38,27 +39,45 @@ if (Test-Path -LiteralPath $ConfigPath) {
 
 $mode = $null
 $cycleMode = $false
+$repoMapTokens = 4000
+$repoMapOverride = $false
 $forwardArgs = @()
 
 for ($i = 0; $i -lt $args.Count; $i++) {
     $a = $args[$i]
     switch ($a) {
-        "--cycle"     { $cycleMode = $true }
-        "-c"          { $cycleMode = $true }
-        "--normal"    { if ($null -eq $mode) { $mode = "normal" } else { $forwardArgs += $a } }
-        "-n"          { if ($null -eq $mode) { $mode = "normal" } else { $forwardArgs += $a } }
-        "--local"     { if ($null -eq $mode) { $mode = "local" } else { $forwardArgs += $a } }
-        "-l"          { if ($null -eq $mode) { $mode = "local" } else { $forwardArgs += $a } }
-        "--local-mcp" { if ($null -eq $mode) { $mode = "local-mcp" } else { $forwardArgs += $a } }
-        "-lm"         { if ($null -eq $mode) { $mode = "local-mcp" } else { $forwardArgs += $a } }
-        default       { $forwardArgs += $a }
+        "--cycle"          { $cycleMode = $true }
+        "-c"               { $cycleMode = $true }
+        "--normal"         { if ($null -eq $mode) { $mode = "normal" } else { $forwardArgs += $a } }
+        "-n"               { if ($null -eq $mode) { $mode = "normal" } else { $forwardArgs += $a } }
+        "--local"          { if ($null -eq $mode) { $mode = "local" } else { $forwardArgs += $a } }
+        "-l"               { if ($null -eq $mode) { $mode = "local" } else { $forwardArgs += $a } }
+        "--local-mcp"      { if ($null -eq $mode) { $mode = "local-mcp" } else { $forwardArgs += $a } }
+        "-lm"              { if ($null -eq $mode) { $mode = "local-mcp" } else { $forwardArgs += $a } }
+        "--no-repomap"     { $repoMapTokens = 0; $repoMapOverride = $true }
+        "--repomap-tokens" {
+            if (($i + 1) -lt $args.Count -and $args[$i + 1] -match '^\d+$') {
+                $repoMapTokens = [int]$args[++$i]
+                $repoMapOverride = $true
+            } else {
+                $forwardArgs += $a
+            }
+        }
+        default            { $forwardArgs += $a }
     }
 }
 
+if ($cycleMode -and $mode -eq "normal") {
+    throw "--normal and --cycle cannot be combined."
+}
 if ($cycleMode) {
-    $cycleScript = Join-Path $PSScriptRoot "lclaude_cycle.ps1"
+    $cycleScript = Join-Path $PSScriptRoot "lmclaude_cycle.ps1"
     $cycleParams = @{}
     if ($mode -in @("local", "local-mcp")) { $cycleParams["Mode"] = $mode }
+    if ($repoMapOverride) {
+        if ($repoMapTokens -le 0) { $cycleParams["NoRepoMap"] = $true }
+        else { $cycleParams["RepoMapTokens"] = $repoMapTokens }
+    }
     for ($j = 0; $j -lt $forwardArgs.Count; $j++) {
         $k = $forwardArgs[$j]
         if ($k -eq "--minutes" -and ($j + 1) -lt $forwardArgs.Count) { $cycleParams["Minutes"] = [int]$forwardArgs[++$j] }
@@ -78,7 +97,7 @@ if ($cycleMode) {
 
 if ($null -eq $mode) {
     Write-Host "=================================================" -ForegroundColor Cyan
-    Write-Host " lclaude — выбор профиля запуска Claude Code     " -ForegroundColor Cyan
+    Write-Host " lmclaude — выбор профиля запуска Claude Code     " -ForegroundColor Cyan
     Write-Host "=================================================" -ForegroundColor Cyan
     Write-Host " [1] Обычный Claude (глобальный конфиг, всё включено)"
     Write-Host " [2] Локальный (${ModelName}: 6 базовых инструментов, acceptEdits, MCP выкл.) [Enter]" -ForegroundColor Green
@@ -120,15 +139,22 @@ if ($mode -eq "normal") {
     exit $LASTEXITCODE
 }
 
-$env:ANTHROPIC_BASE_URL = $BaseUrl
-$env:ANTHROPIC_AUTH_TOKEN = $AuthToken
-$env:CLAUDE_CODE_ATTRIBUTION_HEADER = "0"
-$env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1"
-$env:DISABLE_AUTOUPDATER = "1"
-$env:ENABLE_TOOL_SEARCH = "true"
-$env:ANTHROPIC_MODEL = $ModelName
-if ($Monochrome) { $env:NO_COLOR = "1" }
-Remove-Item Env:ANTHROPIC_API_KEY -ErrorAction SilentlyContinue
+if (-not (Test-Path -LiteralPath $ClaudeDir -PathType Container)) {
+    throw "Missing profile: $ClaudeDir. Run the installer first."
+}
+$localEnv = @{
+    CLAUDE_CONFIG_DIR = $ProfileDir
+    ANTHROPIC_BASE_URL = $BaseUrl
+    ANTHROPIC_AUTH_TOKEN = $AuthToken
+    CLAUDE_CODE_ATTRIBUTION_HEADER = "0"
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1"
+    DISABLE_AUTOUPDATER = "1"
+    ENABLE_TOOL_SEARCH = "true"
+    ANTHROPIC_MODEL = $ModelName
+    LMCLAUDE_HOME = $ClaudeDir
+    ANTHROPIC_API_KEY = $null
+}
+if ($Monochrome) { $localEnv.NO_COLOR = "1" }
 
 function Test-LocalServerReady {
     try {
@@ -148,7 +174,7 @@ if (-not (Test-LocalServerReady)) {
     $isPrint = ($forwardArgs -contains "-p") -or ($forwardArgs -contains "--print") -or ([Console]::IsInputRedirected)
     if ($isPrint -or [string]::IsNullOrWhiteSpace($ServerBat) -or -not (Test-Path -LiteralPath $ServerBat)) {
         Write-Host "Ошибка: локальный сервер модели не отвечает на $BaseUrl." -ForegroundColor Red
-        Write-Host "Сначала запустите сервер модели (например Basalt-Ada) и повторите запуск lclaude." -ForegroundColor Yellow
+        Write-Host "Сначала запустите сервер модели (например Basalt-Ada) и повторите запуск lmclaude." -ForegroundColor Yellow
         exit 1
     }
 
@@ -182,13 +208,68 @@ if (-not (Test-LocalServerReady)) {
     Write-Host "Модель загружена! Запускаю Claude Code..." -ForegroundColor Green
 }
 
+$ProjectDir = (Get-Location).Path
+$isNonInteractive = ($forwardArgs -contains "-p") -or ($forwardArgs -contains "--print") -or ([Console]::IsInputRedirected)
+
+$InitHelperScript = Join-Path $ClaudeDir "lmclaude_init.ps1"
+if (-not (Test-Path -LiteralPath $InitHelperScript)) { throw "Run install.bat to repair lmclaude." }
+. $InitHelperScript
+$HookPyExe = Find-LmClaudePython -ConfigPath $ConfigPath
+$RepoMapPy = Find-LmClaudeRepoMapPython -ConfigPath $ConfigPath -FallbackPy $HookPyExe
+if ([string]::IsNullOrWhiteSpace($HookPyExe) -and $RepoMapPy) { $HookPyExe = $RepoMapPy }
+$null = Initialize-LmClaudeWorkspace -ProjectDir $ProjectDir -PyExe $HookPyExe -Quiet:$isNonInteractive
+Invoke-LmClaudeGitPrompt -ProjectDir $ProjectDir -IsNonInteractive $isNonInteractive -PyExe $HookPyExe
+
 $settingsFile = if ($useMcp) { $LocalMcpSettings } else { $LocalSettings }
+$effectiveSettingsFile = $settingsFile
+$tempSettingsFile = $null
+
+# Inject SessionStart context (.lmclaude/ memory, TODO, errors, git log, Aider RepoMap) by default
+$SessionHookScript = Join-Path $ClaudeDir "session_hook.py"
+$RepoMapScript     = Join-Path $ClaudeDir "lmclaude_repomap\repomap_runner.py"
+
+if ($HookPyExe -and (Test-Path -LiteralPath $SessionHookScript) -and (Test-Path -LiteralPath $settingsFile)) {
+    try {
+        $localEnv.LMCLAUDE_PROJECT_DIR    = $ProjectDir
+        $localEnv.LMCLAUDE_REPOMAP_PY     = $RepoMapPy
+        $localEnv.LMCLAUDE_REPOMAP_SCRIPT = $RepoMapScript
+        $localEnv.LMCLAUDE_REPOMAP_TOKENS = "$repoMapTokens"
+        $localEnv.LMCLAUDE_REPOMAP_CACHE  = (Join-Path $env:TEMP "lmclaude_repomap_cache")
+        $localEnv.LMCLAUDE_REPOMAP_STATS  = (Join-Path $ClaudeDir "lmclaude_repomap\repomap_stats.jsonl")
+
+        $mergedDir = Join-Path $env:TEMP "lmclaude_session"
+        New-Item -ItemType Directory -Force -Path $mergedDir | Out-Null
+        $tempSettingsFile = Join-Path $mergedDir ("session_{0}_{1}.settings.json" -f $PID, ([Guid]::NewGuid().ToString("N").Substring(0, 8)))
+
+        $settingsObj = Get-Content -LiteralPath $settingsFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $hookCmd = "`"$($HookPyExe.Replace('\', '/'))`" `"$($SessionHookScript.Replace('\', '/'))`""
+        $sessionStartEntry = @(@{ hooks = @(@{ type = "command"; command = $hookCmd }) })
+
+        if ($null -eq $settingsObj.hooks) {
+            $hooksObj = [PSCustomObject]@{ SessionStart = $sessionStartEntry }
+            $settingsObj | Add-Member -NotePropertyName "hooks" -NotePropertyValue $hooksObj -Force
+        } else {
+            $existingStart = @()
+            if ($null -ne $settingsObj.hooks.SessionStart) {
+                $existingStart = @($settingsObj.hooks.SessionStart)
+            }
+            $settingsObj.hooks | Add-Member -NotePropertyName "SessionStart" -NotePropertyValue ($existingStart + $sessionStartEntry) -Force
+        }
+
+        $settingsJson = $settingsObj | ConvertTo-Json -Depth 10
+        [System.IO.File]::WriteAllText($tempSettingsFile, $settingsJson, (New-Object System.Text.UTF8Encoding($false)))
+        $effectiveSettingsFile = $tempSettingsFile
+    } catch {
+        $effectiveSettingsFile = $settingsFile
+    }
+}
+
 $toolsList = @("Bash", "Read", "Edit", "Write", "Glob", "Grep") + $extraTools
 $toolsCsv = $toolsList -join ","
 
 $cliArgs = @(
     "--setting-sources", "project,local",
-    "--settings", $settingsFile,
+    "--settings", $effectiveSettingsFile,
     "--model", $ModelName,
     "--tools", $toolsCsv,
     "--allowedTools", "Bash", "Read", "Edit", "Write", "Glob", "Grep"
@@ -198,5 +279,12 @@ if ($forwardArgs -notcontains "--permission-mode") {
 }
 
 $cliArgs += $forwardArgs
-& $ClaudeExe @cliArgs
-exit $LASTEXITCODE
+try {
+    Invoke-LmClaudeProcess $localEnv { & $ClaudeExe @cliArgs }
+    $exitCode = $LASTEXITCODE
+} finally {
+    if ($tempSettingsFile -and (Test-Path -LiteralPath $tempSettingsFile)) {
+        Remove-Item -LiteralPath $tempSettingsFile -Force -ErrorAction SilentlyContinue
+    }
+}
+exit $exitCode

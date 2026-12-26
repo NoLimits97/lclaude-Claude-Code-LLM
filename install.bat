@@ -1,4 +1,5 @@
 @echo off
+setlocal
 chcp 65001 >nul
 cd /d "%~dp0"
 
@@ -19,4 +20,6 @@ if "%PYEXE%"=="" (
 )
 
 %PYEXE% "%~dp0install.py" %*
+set "RESULT=%ERRORLEVEL%"
 pause
+exit /b %RESULT%

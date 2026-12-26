@@ -1,8 +1,8 @@
 [🇬🇧 English](README.md) | 🇷🇺 **Русский**
 
-# `lclaude` — облегчённая обвязка Claude Code для локальных LLM и автономных циклов (`--cycle`)
+# `lmclaude` — облегчённая обвязка Claude Code для локальных LLM и автономных циклов (`--cycle`)
 
-![Монохромный интерфейс lclaude в режиме --cycle](assets/lclaude-monochrome.png)
+![Монохромный интерфейс lmclaude в режиме --cycle](assets/lclaude-monochrome.png)
 
 > [!IMPORTANT]
 > **Проверенный стенд и ограничения тестирования**
@@ -11,20 +11,28 @@
 > - **Модель:** `Qwen4-35B-A3B` (`unsloth/Qwen4-35B-A3B-GGUF`, квантизация **`UD-IQ3_XXS`**, перепакованная в `.basalt` + драфтер `DFlash2`, KV-кэш `k8v4`).
 > - **Окружение:** Windows 11, RTX 4070 Laptop 8 ГБ VRAM, 16 ГБ RAM, Claude Code CLI `v2.1.316–v2.1.341`.
 >
-> **Другие модели и другие движки инференса (`llama.cpp`, `Strata`, `LM Studio`, `Ollama`, `vLLM` и т. д.) НЕ тестировались.** Базовый профиль `lclaude`, RepoMap и таймер в `--cycle` в теории должны работать с любым сервером, поддерживающим Anthropic `/v1/messages`, но на практике это не проверялось. Контроль остатка контекста (`GET /slots`) и живое снижение ризонинга (`POST /v1/reasoning`) работают только с пропатченным `Basalt-Ada`.
+> **Другие модели и другие движки инференса (`llama.cpp`, `Strata`, `LM Studio`, `Ollama`, `vLLM` и т. д.) НЕ тестировались.** Базовый профиль `lmclaude`, RepoMap и таймер в `--cycle` в теории должны работать с любым сервером, поддерживающим Anthropic `/v1/messages`, но на практике это не проверялось. Контроль остатка контекста (`GET /slots`) и живое снижение ризонинга (`POST /v1/reasoning`) работают только с пропатченным `Basalt-Ada`.
 
 ---
 
-## Что нового в `v1.1.0`
+## Что нового в `v1.3.0`
 
-- **Автоматическая карта репозитория (Aider RepoMap) на `SessionStart`:** на старте каждого цикла хук автоматически строит компактную карту файлов, классов и сигнатур (по умолчанию до `1 400` токенов) и подмешивает её в контекст сразу под `memory.md`.
-  - Взято и адаптировано из проекта **[Aider](https://github.com/Aider-AI/aider)** (`aider/repomap.py` + 31 Tree-sitter `.scm`-запрос, лицензия Apache-2.0 — см. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
-  - **Два режима работы:** при наличии опциональных пакетов (`src/repomap/requirements-repomap.txt`) или установленного `aider-chat` работает полноценный **Tree-sitter + Personalized PageRank**; на голом Python 3.10+ без зависимостей автоматически включается **встроенный stdlib-fallback** (Python `ast` + regex-сигнатуры).
-  - Кэш тегов хранится в `%TEMP%\lclaude_repomap_cache` и не мусорит в папке проекта.
-  - Управление флагами: `--repomap-tokens N` (по умолчанию `1400`) или `--no-repomap`.
-- **Авто-инициализация проекта в `--cycle`:**
-  - Если в папке проекта ещё нет `memory.md`, `lclaude --cycle` сам создаёт аккуратный стартовый шаблон `memory.md`.
-  - Если в папке лежит `SPEC.md`, но нет `cycle_prompt.txt` и `--prompt`, автоматически подхватывается поэтапный промпт цикла (с явным указанием не перечитывать уже переданный `memory.md`).
+- **Одна команда `lmclaude`.** Настройки и история локального CLI вынесены в `~/.claude-local/`. Перед установкой удалите старый `lclaude` через его `uninstall.bat`.
+- **Структурированная память проекта (папка `.lmclaude/`):** создаётся автоматически в рабочих папках проектов (с защитой от системных/общих папок вроде `C:\`, `Desktop`, `Downloads`) и полностью совместима со старыми проектами, где файлы лежат в корне:
+  - `.lmclaude/CLAUDE.md` — правила проекта, стек и команды тестов (инжектится на `SessionStart`, если лежит в `.lmclaude/`, не дублируя корневой `CLAUDE.md` / `.claude/CLAUDE.md`).
+  - `.lmclaude/TODO.md` — чеклист задач (`[ ]` / `[~]` / `[x]`); хук детерминированно подгружает **только открытые и активные задачи** + счётчик `выполнено X/Y` (поддерживает `- [ ]`, `1. [ ]` и фолбэк для списка без чекбоксов).
+  - `.lmclaude/memory.md` — компактная **передача смены** (перезаписывается целиком, ≤ 40–50 строк; жёсткий лимит 4 КБ / 100 строк с сохранением **свежего хвоста**, если старый файл разросся).
+  - `.lmclaude/errors.md` — долгоживущие грабли, ошибки среды, мёртвые API и хрупкие инварианты (**загружается целиком без обрезки**, с рекомендацией держать файл компактным и переносить повторяющиеся правила в `CLAUDE.md`).
+  - Нетронутые стартовые шаблоны автоматически пропускаются, чтобы на новом проекте не тратить токены впустую.
+- **Единый контекст в интерактивном `lmclaude -l`:** Aider RepoMap, `git log -n 8 --oneline` и память `.lmclaude/` теперь по умолчанию подгружаются на `SessionStart` **и в обычном интерактивном режиме** (управление: `--repomap-tokens N` и `--no-repomap`).
+- **Локальный `git init` + стартовый коммит:** при запуске `lmclaude` в папке без `.git` предлагается инициализировать **только локальный** репозиторий (без remote), настроить `.gitignore` (расширенный базовый список + вопрос про дополнительные исключения; `.lmclaude/` коммитится локально) и сразу сделать стартовый коммит для `git diff` / `git log` / отката. Отказ запоминается в `.lmclaude/.no_git_prompt`.
+- **Улучшенные хук `--cycle` и ранжирование RepoMap:**
+  - Независимость от порядка закрытия смены: запись `memory.md` с `STATUS: STAGE_DONE` / `ALL_DONE` (или по сворачиванию) больше не блокирует последующие правки `TODO.md` и `errors.md` в том же ходе, а точная проверка пути исключает ложные срабатывания на `tests/fixtures/memory.md`.
+  - RepoMap определяет git через `git rev-parse --show-toplevel` (уважает родительский `.gitignore` в подпапках), учитывает `.lmclaude/cycle_prompt.txt` и открытые задачи `TODO.md`, а из `memory.md` читает только свежий хвост 4 КБ.
+
+### Ключевое из `v1.1.0`
+
+- **Автоматическая карта репозитория (Aider RepoMap) на `SessionStart`:** встроенный **[Aider](https://github.com/Aider-AI/aider)** (`aider/repomap.py` + 31 Tree-sitter `.scm`-запрос, лицензия Apache-2.0 — см. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) с двумя режимами (**Tree-sitter + Personalized PageRank** или встроенный stdlib-fallback без зависимостей) и кэшем в `%TEMP%\lmclaude_repomap_cache`.
 - **Подтверждённый эффект на реальных проектах:** на 60-файловом проекте (~14 000 строк Python, `TG_Dowloader_bot`, задача `/find`) генерация Aider RepoMap заняла **`0.65 сек`** и сократила разведку кода (`Read`/`Glob`/`Grep`) на **−52%** (`29 → 14`, `Grep: 7 → 0`), число ходов ассистента на **−25%**, а количество правок `Edit` на **−34%**.
 
 ---
@@ -37,20 +45,28 @@
 - Локальный сервер модели (проверено на `Basalt-Ada` + `Qwen4-35B-A3B UD-IQ3_XXS`)
 
 ### Установка из ZIP-релиза
-1. Скачайте `lclaude-cycle-v1.1.zip` со страницы **[Releases](https://github.com/NoLimits97/lclaude-Claude-Code-LLM-/releases)** и распакуйте в любую папку.
+
+> [!IMPORTANT]
+> **Переход с lclaude.** Закройте старые сеансы и запишите параметры сервера. Сначала запустите **`uninstall.bat` из старого архива lclaude**. Только после удаления запустите **`install.bat` из нового архива lmclaude**. При первой установке пропустите удаление.
+>
+> До первого запуска в проекте переименуйте папку `.lclaude` в `.lmclaude`, если хотите перенести память. Если есть обе папки, сравните файлы вручную. При необходимости восстановите облачную модель через `/model` в обычном `claude`.
+
+В режимах `-l`, `-lm`, в конструкторе и `--cycle` переменная `CLAUDE_CONFIG_DIR` указывает на `~/.claude-local`. У настроек и истории `/resume` свой каталог. Файлы обвязки лежат в `~/.claude-local/lmclaude/`. Проектные настройки остаются общими. `lmclaude --normal` и пункт 1 сохраняют исходное окружение. При первом запуске Claude Code может предложить начальную настройку.
+
+1. Скачайте `lmclaude-cycle-v1.3.zip` со страницы **[Releases](https://github.com/NoLimits97/lclaude-Claude-Code-LLM/releases)** и распакуйте в любую папку.
 2. Запустите **`install.bat`** (двойным кликом или из терминала).
 3. Подтвердите URL сервера (`http://127.0.0.1:8080`), имя модели (`qwen4-35b-a3b`), монохромную тему (`NO_COLOR=1`) и при желании путь к `.bat` запуска вашего сервера.
-4. Откройте новое окно терминала и запускайте **`lclaude`** или **`lclaude --cycle`**.
+4. Откройте новое окно терминала и запускайте **`lmclaude`** или **`lmclaude --cycle`**.
 
-> Установщик **не изменяет** ваш существующий `%USERPROFILE%\.claude\settings.json`. Для удаления достаточно запустить **`uninstall.bat`**.
+> Удаление через новый `uninstall.bat` сохраняет историю, настройки Claude Code и память проектов.
 
 ### Опционально: полный Tree-sitter + PageRank для RepoMap
 Из коробки работает встроенный stdlib-режим без зависимостей (либо автоматически подхватывается окружение `aider-chat`, если оно уже стоит через `uv tool`). Чтобы включить полноценный встроенный движок Aider RepoMap (Tree-sitter + PageRank) в отдельном `.venv`:
 ```powershell
-uv venv "%USERPROFILE%\.claude\lclaude_repomap\.venv"
-uv pip install --python "%USERPROFILE%\.claude\lclaude_repomap\.venv\Scripts\python.exe" -r "%USERPROFILE%\.claude\lclaude_repomap\requirements-repomap.txt"
+uv venv "%USERPROFILE%\.claude-local\lmclaude\lmclaude_repomap\.venv"
+uv pip install --python "%USERPROFILE%\.claude-local\lmclaude\lmclaude_repomap\.venv\Scripts\python.exe" -r "%USERPROFILE%\.claude-local\lmclaude\lmclaude_repomap\requirements-repomap.txt"
 ```
-*(Можно также создать это же `.venv` через `python -m venv` + `pip install -r` — `lclaude_cycle.ps1` подхватит его автоматически.)*
+*(Можно также создать это же `.venv` через `python -m venv` + `pip install -r` — `lmclaude_cycle.ps1` подхватит его автоматически.)*
 
 ### Опциональный патч для `Basalt-Ada` (живое переключение ризонинга `POST /v1/reasoning`)
 Чтобы хук `--cycle` умел мгновенно снижать ризонинг до `low / 2000` токенов перед записью `memory.md` без перезапуска модели, примените патч в корне репозитория `Basalt-Ada`:
@@ -60,13 +76,16 @@ git apply patches\basalt-ada-reasoning.patch
 
 ### Содержимое архива
 ```text
-lclaude-cycle/
+lmclaude-cycle/
 ├── install.bat / install.py          # Интерактивный установщик (добавляет ~/.local/bin в PATH)
-├── uninstall.bat                     # Удаление файлов lclaude без правки settings.json
+├── uninstall.bat                     # Удаление файлов lmclaude без правки settings.json
 ├── src/
-│   ├── lclaude.cmd / lclaude.ps1     # Запуск профилей и CLI-обвязка
-│   ├── lclaude_cycle.ps1             # Автономный оркестратор циклов (авто-init + RepoMap)
-│   ├── cycle_hook.py                 # Хуки SessionStart / PostToolUse / Stop
+│   ├── lmclaude.cmd / lmclaude.ps1     # Запуск профилей + интерактивный SessionStart хук и git-промпт
+│   ├── lmclaude_cycle.ps1             # Автономный оркестратор циклов (.lmclaude/ + RepoMap)
+│   ├── lmclaude_init.ps1              # Общие хелперы инициализации .lmclaude/ и локального git
+│   ├── context_builder.py            # Единый билдер памяти (.lmclaude/), TODO, errors, git log и RepoMap
+│   ├── session_hook.py               # Интерактивный SessionStart-хук
+│   ├── cycle_hook.py                 # Хуки цикла SessionStart / PostToolUse / Stop
 │   ├── cycle_system_prompt.md        # Системный промпт режима --cycle
 │   └── repomap/                      # Автономный Aider RepoMap (Apache-2.0) + stdlib fallback
 │       ├── aider_repomap.py          # Адаптировано из Aider (Tree-sitter + PageRank)
@@ -93,31 +112,31 @@ lclaude-cycle/
 3. **Неработающий автокомпакт на локальном контексте:** для неизвестных моделей Claude Code считает окно равным `200k–1M`, а флаг `--autocompact` не опускается ниже `100k`. На окнах `45k–64k` контекст переполняется раньше, чем сработает сжатие.
 4. **Деградация на длинных задачах:** после 40–60 минут работы в одной сессии локальная 35B-модель начинает терять фокус — ей полезнее сбросить контекст и продолжить с компактным `memory.md` и свежей картой репозитория.
 
-**`lclaude`** решает эти проблемы поверх официального `claude.exe` **без модификации самого бинарника** — только через документированные флаги, профили настроек и хуки.
+**`lmclaude`** решает эти проблемы поверх официального `claude.exe` **без модификации самого бинарника** — только через документированные флаги, профили настроек и хуки.
 
 ---
 
-## 2. Чем `lclaude` отличается от обычного `claude`
+## 2. Чем `lmclaude` отличается от обычного `claude`
 
-| Параметр | Обычный `claude` | `lclaude` (профиль `[2] -l`) | `lclaude` (профиль `[3]` конструктор) |
+| Параметр | Обычный `claude` | `lmclaude` (профиль `[2] -l`) | `lmclaude` (профиль `[3]` конструктор) |
 |---|---|---|---|
 | **Базовый системный промпт** | Стандартный (~6.9 КБ) | Не тронут (~6.8 КБ) | Не тронут |
 | **Встроенные инструменты** | 14+ (вкл. `Agent`, `Workflow`, `ToolSearch`, `Skill`, `ScheduleWakeup`) | **6 базовых:** `Bash, Read, Edit, Write, Glob, Grep` | Базовые 6 + выбор при старте (`MCP`, `ScheduleWakeup`, `Skill`, `ToolSearch`) |
 | **Размер схем инструментов** | ~36.7 КБ (~12.9k токенов старта) | ~12 КБ (~5.5k токенов старта, **−57%**) | Зависит от выбранных опций |
 | **Режим разрешений** | `auto mode` (фоновый классификатор) | **`acceptEdits`** + `Bash(*)` в allow-листе (без классификатора) | `acceptEdits` + `Bash(*)` |
 | **MCP-серверы** | Включены все | Выключены (`enableAllProjectMcpServers: false`) | Включаются по выбору `[1]` |
-| **Глобальный `~/.claude/settings.json`** | Используется | Изолирован (`--setting-sources project,local`) | Изолирован |
+| **Глобальный `~/.claude/settings.json`** | Используется | Изолирован (`CLAUDE_CONFIG_DIR + --setting-sources project,local`) | Изолирован |
 | **Оформление** | Цветное | Монохромное (`NO_COLOR=1`) | Монохромное (`NO_COLOR=1`) |
 
 ---
 
-## 3. Как работает автономный режим `lclaude --cycle`
+## 3. Как работает автономный режим `lmclaude --cycle`
 
 Режим `--cycle` запускает цепочку **живых видимых окон** Claude Code с чистым контекстом на каждом шаге. Между циклами передаётся компактный **`memory.md`** (создаётся автоматически) и свежая **карта репозитория (Aider RepoMap)**.
 
 ```mermaid
 flowchart TD
-    A["Старт цикла N (lclaude --cycle)"] --> B["SessionStart хук:<br/>сброс /v1/reasoning,<br/>авто-init memory.md,<br/>генерация Aider RepoMap (~1 сек),<br/>подстановка memory.md + RepoMap"]
+    A["Старт цикла N (lmclaude --cycle)"] --> B["SessionStart хук:<br/>сброс /v1/reasoning,<br/>авто-init memory.md,<br/>генерация Aider RepoMap (~1 сек),<br/>подстановка memory.md + RepoMap"]
     B --> C["Работа агента<br/>(живое окно Claude Code)"]
     C --> D{"PostToolUse хук<br/>проверяет условия"}
     D -->|"Обычный шаг"| C
@@ -132,10 +151,10 @@ flowchart TD
 ```
 
 ### Ключевые особенности механики
-- **Нулевое загрязнение проекта:** временные хуки лежат в `%TEMP%\lclaude_cycle\`, а SQLite-кэш RepoMap — в `%TEMP%\lclaude_repomap_cache`.
+- **Нулевое загрязнение проекта:** временные хуки лежат в `%TEMP%\lmclaude_cycle\`, а SQLite-кэш RepoMap — в `%TEMP%\lmclaude_repomap_cache`.
 - **Авто-инициализация:** если в папке нет `memory.md`, создаётся чистый стартовый шаблон; если есть `SPEC.md` без `cycle_prompt.txt`, автоматически подставляется поэтапный промпт цикла.
 - **Живое снижение ризонинга:** за `<= 8 мин` до конца таймера или при остатке `<= 24k` токенов хук шлёт `POST /v1/reasoning {"effort": "low", "budget": 2000}` — KV-кэш остаётся горячим, а сохранение `memory.md` проходит за секунды.
-- **Антизависание и автокоммиты:** перезапуск при простое `>= IdleTimeoutMin` (10 мин) и автоматические git-коммиты `lclaude cycle N: checkpoint` / `all_done`.
+- **Антизависание и автокоммиты:** перезапуск при простое `>= IdleTimeoutMin` (10 мин) и автоматические git-коммиты `lmclaude cycle N: checkpoint` / `all_done`.
 
 ---
 
@@ -143,23 +162,25 @@ flowchart TD
 
 ### Обычный запуск
 ```powershell
-lclaude            # Интерактивное меню: [1] обычный, [2] локальный, [3] конструктор
-lclaude -n         # Сразу обычный Claude (цветной, глобальный конфиг)
-lclaude -l         # Сразу локальный профиль (6 инструментов, acceptEdits, MCP выкл.)
-lclaude -lm        # Сразу локальный профиль + проектные MCP
+lmclaude                     # Интерактивное меню: [1] обычный, [2] локальный, [3] конструктор
+lmclaude -n                  # Сразу обычный Claude (цветной, глобальный конфиг)
+lmclaude -l                  # Локальный профиль (.lmclaude/ память + Aider RepoMap + 6 инструментов)
+lmclaude -l --repomap-tokens 2000  # Локальный профиль со своим бюджетом RepoMap
+lmclaude -l --no-repomap     # Локальный профиль без RepoMap (память .lmclaude/ и git log остаются)
+lmclaude -lm                 # Локальный профиль + проектные MCP
 ```
 
 ### Автономный цикл (`--cycle`)
 ```powershell
 # Интерактивный запуск в текущей папке (сам найдёт cycle_prompt.txt или SPEC.md)
-lclaude --cycle
+lmclaude --cycle
 
-# Поэтапная сборка с RepoMap (по умолчанию 1400 токенов)
-lclaude --cycle -l --minutes 25 --max-cycles 6 --ctx-left 24000
+# Поэтапная сборка с RepoMap (по умолчанию 4000 токенов)
+lmclaude --cycle -l --minutes 25 --max-cycles 6 --ctx-left 24000
 
 # Настройка бюджета RepoMap или отключение
-lclaude --cycle -l --minutes 30 --repomap-tokens 2000 --prompt-file cycle_prompt.txt
-lclaude --cycle -l --minutes 25 --no-repomap --prompt "Рефакторинг модуля X по SPEC.md"
+lmclaude --cycle -l --minutes 30 --repomap-tokens 2000 --prompt-file cycle_prompt.txt
+lmclaude --cycle -l --minutes 25 --no-repomap --prompt "Рефакторинг модуля X по SPEC.md"
 ```
 
 | Флаг `--cycle` | По умолчанию | Назначение |
@@ -170,7 +191,7 @@ lclaude --cycle -l --minutes 25 --no-repomap --prompt "Рефакторинг м
 | `--ctx-left N` | `24000` | Порог остатка контекста (токенов) для мягкого сворачивания |
 | `--max-cycles N` | `10` | Максимум циклов (`0` = бесконечно до `STATUS: ALL_DONE`) |
 | `--pause N` | `8` | Пауза в секундах между циклами |
-| `--repomap-tokens N` | `1400` | Бюджет токенов для Aider RepoMap (`0` — выкл.) |
+| `--repomap-tokens N` | `4000` | Бюджет токенов для Aider RepoMap (`0` — выкл.) |
 | `--no-repomap` | выкл. | Отключить генерацию RepoMap |
 | `--prompt "..."` | — | Текст задачи напрямую |
 | `--prompt-file path` | автопоиск `cycle_prompt.txt` / `SPEC.md` | Путь к файлу с инструкцией цикла |
@@ -213,5 +234,5 @@ lclaude --cycle -l --minutes 25 --no-repomap --prompt "Рефакторинг м
 
 ## 6. Благодарности и лицензии
 
-- Проект `lclaude-cycle` распространяется под лицензией **MIT** ([LICENSE](LICENSE)).
+- Проект `lmclaude-cycle` распространяется под лицензией **MIT** ([LICENSE](LICENSE)).
 - Механизм карты репозитория (`src/repomap/aider_repomap.py` и `src/repomap/queries/tree-sitter-language-pack/*.scm`) взят и адаптирован из проекта **[Aider](https://github.com/Aider-AI/aider)** по лицензии **Apache License 2.0**. Полная атрибуция и список изменений приведены в [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

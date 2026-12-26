@@ -10,7 +10,7 @@
     [int]$FinishGraceSeconds = 5,
     [string]$Prompt = "",
     [string]$PromptFile = "",
-    [int]$RepoMapTokens = 1400,
+    [int]$RepoMapTokens = 4000,
     [switch]$NoRepoMap
 )
 
@@ -20,12 +20,17 @@
 $ErrorActionPreference = "Continue"
 
 $ProjectDir = (Get-Location).Path
-$ClaudeDir = Join-Path $env:USERPROFILE ".claude"
-$ConfigPath = Join-Path $ClaudeDir "lclaude.json"
+$ProfileDir = Join-Path $env:USERPROFILE ".claude-local"
+$ClaudeDir = Join-Path $ProfileDir "lmclaude"
+$ConfigPath = Join-Path $ClaudeDir "lmclaude.json"
 $HookScript = Join-Path $ClaudeDir "cycle_hook.py"
 $CycleSysPrompt = Join-Path $ClaudeDir "cycle_system_prompt.md"
-$RepoMapDir = Join-Path $ClaudeDir "lclaude_repomap"
+$InitHelperScript = Join-Path $ClaudeDir "lmclaude_init.ps1"
+$RepoMapDir = Join-Path $ClaudeDir "lmclaude_repomap"
 $RepoMapScript = Join-Path $RepoMapDir "repomap_runner.py"
+
+if (-not (Test-Path -LiteralPath $InitHelperScript)) { throw "Run install.bat to repair lmclaude." }
+. $InitHelperScript
 
 # Load universal config
 $BaseUrl = "http://127.0.0.1:8080"
@@ -38,11 +43,11 @@ $Monochrome = $true
 if (Test-Path -LiteralPath $ConfigPath) {
     try {
         $cfg = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($cfg.base_url)      { $BaseUrl = "$($cfg.base_url)".TrimEnd("/") }
-        if ($cfg.auth_token)    { $AuthToken = "$($cfg.auth_token)" }
-        if ($cfg.model)         { $ModelName = "$($cfg.model)" }
-        if ($cfg.python_exe)    { $PyExe = "$($cfg.python_exe)" }
-        if ($cfg.repomap_python){ $RepoMapPy = "$($cfg.repomap_python)" }
+        if ($cfg.base_url)       { $BaseUrl = "$($cfg.base_url)".TrimEnd("/") }
+        if ($cfg.auth_token)     { $AuthToken = "$($cfg.auth_token)" }
+        if ($cfg.model)          { $ModelName = "$($cfg.model)" }
+        if ($cfg.python_exe)     { $PyExe = "$($cfg.python_exe)" }
+        if ($cfg.repomap_python) { $RepoMapPy = "$($cfg.repomap_python)" }
         if ($null -ne $cfg.monochrome) { $Monochrome = [bool]$cfg.monochrome }
     } catch {}
 }
@@ -59,8 +64,12 @@ if (-not (Test-Path -LiteralPath $HookScript)) {
 }
 
 if ([string]::IsNullOrWhiteSpace($PyExe) -or -not (Test-Path -LiteralPath $PyExe)) {
-    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
-    if ($pyCmd) { $PyExe = $pyCmd.Source }
+    if (Get-Command Find-LmClaudePython -ErrorAction SilentlyContinue) {
+        $PyExe = Find-LmClaudePython -ConfigPath $ConfigPath -RepoMapPy $RepoMapPy
+    } else {
+        $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+        if ($pyCmd) { $PyExe = $pyCmd.Source }
+    }
 }
 if ([string]::IsNullOrWhiteSpace($PyExe) -or -not (Test-Path -LiteralPath $PyExe)) {
     Write-Host "Ошибка: Python не найден (укажите python_exe в $ConfigPath или добавьте python в PATH)." -ForegroundColor Red
@@ -70,20 +79,24 @@ if ([string]::IsNullOrWhiteSpace($PyExe) -or -not (Test-Path -LiteralPath $PyExe
 # Resolve Python for RepoMap (prefers dedicated venv or existing aider-chat venv for Tree-sitter + PageRank,
 # otherwise falls back to $PyExe which runs the built-in stdlib signature mapper).
 if ([string]::IsNullOrWhiteSpace($RepoMapPy) -or -not (Test-Path -LiteralPath $RepoMapPy)) {
-    $rmCandidates = @(
-        (Join-Path $RepoMapDir ".venv\Scripts\python.exe"),
-        (Join-Path $env:APPDATA "uv\tools\aider-chat\Scripts\python.exe"),
-        (Join-Path $env:LOCALAPPDATA "uv\tools\aider-chat\Scripts\python.exe"),
-        $PyExe
-    )
-    foreach ($rc in $rmCandidates) {
-        if ($rc -and (Test-Path -LiteralPath $rc)) { $RepoMapPy = $rc; break }
+    if (Get-Command Find-LmClaudeRepoMapPython -ErrorAction SilentlyContinue) {
+        $RepoMapPy = Find-LmClaudeRepoMapPython -ConfigPath $ConfigPath -FallbackPy $PyExe
+    } else {
+        $rmCandidates = @(
+            (Join-Path $RepoMapDir ".venv\Scripts\python.exe"),
+            (Join-Path $env:APPDATA "uv\tools\aider-chat\Scripts\python.exe"),
+            (Join-Path $env:LOCALAPPDATA "uv\tools\aider-chat\Scripts\python.exe"),
+            $PyExe
+        )
+        foreach ($rc in $rmCandidates) {
+            if ($rc -and (Test-Path -LiteralPath $rc)) { $RepoMapPy = $rc; break }
+        }
     }
 }
 if ($NoRepoMap) { $RepoMapTokens = 0 }
 
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host " lclaude --cycle | Автономный итерационный режим            " -ForegroundColor Cyan
+Write-Host " lmclaude --cycle | Автономный итерационный режим            " -ForegroundColor Cyan
 Write-Host " Папка проекта: $ProjectDir" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 
@@ -107,6 +120,7 @@ if ($MaxCycles -lt 0) {
 
 if ([string]::IsNullOrWhiteSpace($Prompt) -and [string]::IsNullOrWhiteSpace($PromptFile)) {
     $autoPromptFiles = @(
+        (Join-Path $ProjectDir ".lmclaude\cycle_prompt.txt"),
         (Join-Path $ProjectDir "cycle_prompt.txt"),
         (Join-Path $ProjectDir "new_files\cycle_prompt.txt")
     )
@@ -120,35 +134,20 @@ if ([string]::IsNullOrWhiteSpace($Prompt) -and [string]::IsNullOrWhiteSpace($Pro
     if ([string]::IsNullOrWhiteSpace($PromptFile)) {
         $specPath = Join-Path $ProjectDir "SPEC.md"
         if (Test-Path -LiteralPath $specPath) {
-            $Prompt = "Контекст memory.md и карта репозитория уже переданы на старте сессии (не перечитывай memory.md без нужды). Прочитай SPEC.md, определи следующий незавершённый этап из ТЗ. Выполни СТРОГО ЭТОТ ОДИН ЭТАП полностью, напиши и прогони все тесты (включая предыдущие этапы), добейся 100% pass. Затем обнови memory.md и добавь отдельной строкой STATUS: STAGE_DONE (или STATUS: ALL_DONE после финального этапа) и сразу заверши ответ."
+            $Prompt = "Контекст памяти (.lmclaude/memory.md, errors.md, открытые задачи TODO.md), git log и карта репозитория уже переданы на старте сессии (не перечитывай их с нуля без нужды). Прочитай SPEC.md, определи следующий незавершённый этап из ТЗ. Выполни СТРОГО ЭТОТ ОДИН ЭТАП полностью, напиши и прогони все тесты (включая предыдущие этапы), добейся 100% pass. Затем сначала обнови TODO.md (и при наличии граблей добавь их в errors.md), а последним шагом компактно перезапиши передачу смены в memory.md, добавь отдельной строкой STATUS: STAGE_DONE (или STATUS: ALL_DONE после финального этапа) и сразу заверши ответ."
             Write-Host "Авто-инициализация: найден SPEC.md — выбран стандартный поэтапный промпт цикла." -ForegroundColor Green
         } else {
-            $Prompt = (Read-Host "Задача для автономного цикла (Enter = продолжать по SPEC.md / memory.md / CLAUDE.md)").Trim()
+            $Prompt = (Read-Host "Задача для автономного цикла (Enter = продолжать по TODO.md / memory.md / CLAUDE.md)").Trim()
         }
     }
 }
 
-# Auto-initialize starter memory.md if missing
-$MemoryFilePath = Join-Path $ProjectDir "memory.md"
-if (-not (Test-Path -LiteralPath $MemoryFilePath)) {
-    $starterMem = @(
-        "# Память проекта (lclaude)",
-        "",
-        "## Что сделано",
-        "- (пока нет завершённых этапов)",
-        "",
-        "## На чём остановился",
-        "- Старт проекта.",
-        "",
-        "## Важные нюансы",
-        "- (фиксируй здесь ключевые особенности среды, команды тестов и архитектурные решения)",
-        "",
-        "## Куда двигаться дальше",
-        "1. Выполнить первый незавершённый этап из SPEC.md / задачи.",
-        ""
-    ) -join "`n"
-    [System.IO.File]::WriteAllText($MemoryFilePath, $starterMem, (New-Object System.Text.UTF8Encoding($false)))
-    Write-Host "Авто-инициализация: создан стартовый memory.md в $ProjectDir" -ForegroundColor Green
+# Auto-initialize .lmclaude/ workspace (CLAUDE.md, TODO.md, memory.md, errors.md) + offer local git init
+$MemoryFilePath = Join-Path $ProjectDir ".lmclaude\memory.md"
+if (Get-Command Initialize-LmClaudeWorkspace -ErrorAction SilentlyContinue) {
+    $wsInfo = Initialize-LmClaudeWorkspace -ProjectDir $ProjectDir -PyExe $PyExe
+    $MemoryFilePath = $wsInfo.MemoryFile
+    Invoke-LmClaudeGitPrompt -ProjectDir $ProjectDir -IsNonInteractive ([Console]::IsInputRedirected) -PyExe $PyExe
 }
 
 if (-not [string]::IsNullOrWhiteSpace($PromptFile)) {
@@ -160,13 +159,13 @@ if (-not [string]::IsNullOrWhiteSpace($PromptFile)) {
 }
 
 if ([string]::IsNullOrWhiteSpace($Prompt)) {
-    $Prompt = "Ты в автономном итерационном цикле: пользователя рядом нет, не задавай вопросов. Контекст memory.md и карта репозитория уже переданы на старте сессии (не перечитывай memory.md без нужды) — сразу продолжай работу по SPEC.md / CLAUDE.md и пункту «Куда двигаться дальше». Когда хук сообщит о завершении цикла — сразу кратко запиши итоги в memory.md (1. Что сделано, 2. На чём остановился, 3. Куда двигаться дальше; если этап завершён — STATUS: STAGE_DONE; если всё выполнено — STATUS: ALL_DONE) и заверши ответ."
+    $Prompt = "Ты в автономном итерационном цикле lmclaude: пользователя рядом нет, не задавай вопросов. Открытые задачи TODO.md, передача смены memory.md, ошибки errors.md, git log и карта репозитория уже переданы на старте сессии — сразу продолжай работу. Когда хук сообщит о завершении цикла — сначала обнови TODO.md (и при необходимости errors.md), затем компактно ПЕРЕЗАПИШИ передачу смены в memory.md (<= 40-50 строк: что сделано, что недоделано, следующий шаг; если всё выполнено — добавь STATUS: ALL_DONE) и заверши ответ."
 }
 
 $BaseSettingsFile = if ($Mode -eq "local-mcp") {
-    Join-Path $ClaudeDir "lclaude-local-mcp.settings.json"
+    Join-Path $ClaudeDir "lmclaude-local-mcp.settings.json"
 } else {
-    Join-Path $ClaudeDir "lclaude-local.settings.json"
+    Join-Path $ClaudeDir "lmclaude-local.settings.json"
 }
 if (-not (Test-Path -LiteralPath $BaseSettingsFile)) {
     Write-Host "Ошибка: файл настроек не найден: $BaseSettingsFile" -ForegroundColor Red
@@ -174,8 +173,8 @@ if (-not (Test-Path -LiteralPath $BaseSettingsFile)) {
 }
 
 $RunId = [Guid]::NewGuid().ToString("N").Substring(0, 10)
-$StateDir = Join-Path $env:TEMP "lclaude_cycle\$RunId"
-$LogDir = Join-Path $env:TEMP "lclaude_cycle\logs"
+$StateDir = Join-Path $env:TEMP "lmclaude_cycle\$RunId"
+$LogDir = Join-Path $env:TEMP "lmclaude_cycle\logs"
 New-Item -ItemType Directory -Force -Path $StateDir, $LogDir | Out-Null
 
 $CycleDoneFlag = Join-Path $StateDir ".cycle_done"
@@ -250,38 +249,54 @@ function Invoke-GitCycleCommit([int]$CycleNum, [bool]$IsAllDone) {
         if (-not $changes) { return }
         & git -C $ProjectDir add -A 2>$null | Out-Null
         $tag = if ($IsAllDone) { "all_done" } else { "checkpoint" }
-        $msg = "lclaude cycle ${CycleNum}: $tag"
-        & git -C $ProjectDir commit -m $msg 2>$null | Out-Null
-        if ($LASTEXITCODE -eq 0) {
-            Write-CycleLog "Git: создан автокоммит '$msg'."
+        $msg = "lmclaude cycle ${CycleNum}: $tag"
+        if (Get-Command Invoke-LmClaudeGitCommit -ErrorAction SilentlyContinue) {
+            $res = Invoke-LmClaudeGitCommit -ProjectDir $ProjectDir -Message $msg
+            if ($res.Ok) {
+                Write-CycleLog "Git: создан автокоммит '$msg'."
+            } else {
+                Write-CycleLog "Git: предупреждение — автокоммит не создался ($($res.Reason))."
+            }
+        } else {
+            & git -C $ProjectDir commit -m $msg 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                Write-CycleLog "Git: создан автокоммит '$msg'."
+            }
         }
     } catch {}
 }
 
-$env:ANTHROPIC_BASE_URL = $BaseUrl
-$env:ANTHROPIC_AUTH_TOKEN = $AuthToken
-$env:CLAUDE_CODE_ATTRIBUTION_HEADER = "0"
-$env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1"
-$env:DISABLE_AUTOUPDATER = "1"
-$env:ENABLE_TOOL_SEARCH = "true"
-$env:ANTHROPIC_MODEL = $ModelName
-if ($Monochrome) { $env:NO_COLOR = "1" }
-Remove-Item Env:ANTHROPIC_API_KEY -ErrorAction SilentlyContinue
+if (-not (Test-Path -LiteralPath $ClaudeDir -PathType Container)) {
+    throw "Missing profile: $ClaudeDir. Run the installer first."
+}
+$localEnv = @{
+    CLAUDE_CONFIG_DIR = $ProfileDir
+    ANTHROPIC_BASE_URL = $BaseUrl
+    ANTHROPIC_AUTH_TOKEN = $AuthToken
+    CLAUDE_CODE_ATTRIBUTION_HEADER = "0"
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1"
+    DISABLE_AUTOUPDATER = "1"
+    ENABLE_TOOL_SEARCH = "true"
+    ANTHROPIC_MODEL = $ModelName
+    ANTHROPIC_API_KEY = $null
 
-$env:LCYCLE_BASE_URL = $BaseUrl
-$env:LCYCLE_AUTH_TOKEN = $AuthToken
-$env:LCYCLE_LIMIT_MIN = "$Minutes"
-$env:LCYCLE_WARN_BEFORE_MIN = "$WarnBefore"
-$env:LCYCLE_MIN_CTX_LEFT = "$CtxLeft"
-$env:LCYCLE_WRAP_EFFORT = "low"
-$env:LCYCLE_WRAP_BUDGET = "2000"
-$env:LCYCLE_STATE_DIR = $StateDir
-$env:LCYCLE_MEMORY_FILE = (Join-Path $ProjectDir "memory.md")
-$env:LCLAUDE_PROJECT_DIR = $ProjectDir
-$env:LCLAUDE_REPOMAP_PY = $RepoMapPy
-$env:LCLAUDE_REPOMAP_SCRIPT = $RepoMapScript
-$env:LCLAUDE_REPOMAP_TOKENS = "$RepoMapTokens"
-$env:LCLAUDE_REPOMAP_CACHE = (Join-Path $env:TEMP "lclaude_repomap_cache")
+    LCYCLE_BASE_URL = $BaseUrl
+    LCYCLE_AUTH_TOKEN = $AuthToken
+    LCYCLE_LIMIT_MIN = "$Minutes"
+    LCYCLE_WARN_BEFORE_MIN = "$WarnBefore"
+    LCYCLE_MIN_CTX_LEFT = "$CtxLeft"
+    LCYCLE_WRAP_EFFORT = "low"
+    LCYCLE_WRAP_BUDGET = "2000"
+    LCYCLE_STATE_DIR = $StateDir
+    LCYCLE_MEMORY_FILE = $MemoryFilePath
+    LMCLAUDE_HOME = $ClaudeDir
+    LMCLAUDE_PROJECT_DIR = $ProjectDir
+    LMCLAUDE_REPOMAP_PY = $RepoMapPy
+    LMCLAUDE_REPOMAP_SCRIPT = $RepoMapScript
+    LMCLAUDE_REPOMAP_TOKENS = "$RepoMapTokens"
+    LMCLAUDE_REPOMAP_CACHE = (Join-Path $env:TEMP "lmclaude_repomap_cache")
+}
+if ($Monochrome) { $localEnv.NO_COLOR = "1" }
 
 $HardTimeoutMin = $Minutes + 2
 $WarnAtMin = [Math]::Max(1, $Minutes - $WarnBefore)
@@ -296,11 +311,12 @@ function Write-CycleLog([string]$msg) {
 Write-Host ""
 Write-Host "Параметры цикла:" -ForegroundColor Green
 Write-Host "  Сервер:         $BaseUrl | Модель: $ModelName | Профиль: $Mode"
+Write-Host "  Память:         $MemoryFilePath (+ .lmclaude/TODO.md, errors.md, CLAUDE.md)"
 Write-Host "  RepoMap:        $(if ($RepoMapTokens -gt 0 -and (Test-Path -LiteralPath $RepoMapScript)) { "ВКЛ (бюджет $RepoMapTokens tok, кэш в %TEMP%, Aider RepoMap)" } else { "ВЫКЛ" })"
 Write-Host "  Таймер:         $Minutes мин (сворачивание на $WarnAtMin мин = за $WarnBefore мин до конца, жёсткий килл: $HardTimeoutMin мин)"
 Write-Host "  Контекст:       сворачивание при остатке <= $CtxLeft токенов (Basalt-Ada /slots)"
 Write-Host "  Антизависание:  перезапуск цикла при простое >= $IdleTimeoutMin мин"
-Write-Host "  Сворачивание:   POST /v1/reasoning -> low / 2000 токенов -> memory.md -> новый цикл"
+Write-Host "  Сворачивание:   POST /v1/reasoning -> low / 2000 токенов -> память -> новый цикл"
 Write-Host "  Макс. циклов:   $(if ($MaxCycles -eq 0) { 'бесконечно' } else { $MaxCycles }) | Лог: $LogFile"
 Write-Host "  Остановка:      Ctrl+C в этом окне" -ForegroundColor Yellow
 Write-Host ""
@@ -320,11 +336,13 @@ try {
 
         $promptArg = ($Prompt -replace "`r`n|`r|`n", " ").Trim().Replace('"', "'")
         $sysPromptArg = if (Test-Path -LiteralPath $CycleSysPrompt) { " --append-system-prompt-file `"$CycleSysPrompt`"" } else { "" }
-        $argLine = "--setting-sources project,local --settings `"$MergedSettingsPath`" --model $ModelName --tools `"Bash,Read,Edit,Write,Glob,Grep`" --allowedTools Bash Read Edit Write Glob Grep --permission-mode acceptEdits$sysPromptArg `"$promptArg`""
+        $argLine = "--setting-sources project,local --settings `"$MergedSettingsPath`" --model `"$ModelName`" --tools `"Bash,Read,Edit,Write,Glob,Grep`" --allowedTools Bash Read Edit Write Glob Grep --permission-mode acceptEdits$sysPromptArg `"$promptArg`""
 
         Write-CycleLog "=== Цикл $cycle | старт живого окна Claude Code ==="
         $cycleStart = Get-Date
-        $proc = Start-Process -FilePath $ClaudeExe -ArgumentList $argLine -WorkingDirectory $ProjectDir -PassThru
+        $proc = Invoke-LmClaudeProcess $localEnv {
+            Start-Process -FilePath $ClaudeExe -ArgumentList $argLine -WorkingDirectory $ProjectDir -PassThru -ErrorAction Stop
+        }
 
         $deadline = (Get-Date).AddMinutes($HardTimeoutMin)
         $timerStateFile = Join-Path $StateDir "timer.json"
@@ -397,7 +415,7 @@ try {
             break
         } elseif ($result -eq "done") {
             Invoke-GitCycleCommit $cycle $false
-            Write-CycleLog "Цикл ${cycle}: завершён штатно за $mins мин (memory.md сохранён). Пауза $PauseSeconds с."
+            Write-CycleLog "Цикл ${cycle}: завершён штатно за $mins мин (память сохранена). Пауза $PauseSeconds с."
             Start-Sleep -Seconds $PauseSeconds
         } elseif ($result -eq "stalled") {
             Write-CycleLog "Цикл ${cycle}: простой >= $IdleTimeoutMin мин (сервер idle, нет вызовов инструментов) — окно закрыто, перезапуск. Пауза $PauseSeconds с."

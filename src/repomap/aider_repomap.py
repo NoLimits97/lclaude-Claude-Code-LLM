@@ -5,7 +5,7 @@ Original file: aider/repomap.py
 Original copyright: Copyright (c) Aider contributors
 Original license: Apache License 2.0 (see THIRD_PARTY_NOTICES.md in repository root)
 
-Modifications for lclaude-cycle:
+Modifications for lmclaude-cycle:
 - Decoupled from aider-internal helpers (dump, Spinner, filter_important_files, tqdm)
 - Loaded tree-sitter tag queries from local sibling ./queries/ directory
 - Compatible with external SQLite tag cache path (via subclassing in repomap_runner.py)

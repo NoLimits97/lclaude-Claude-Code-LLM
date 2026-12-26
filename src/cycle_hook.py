@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-Global iterative-cycle hook for `lclaude --cycle` (v1.1).
+Global iterative-cycle hook for `lmclaude --cycle` (v1.3).
 
 Features:
-  - Auto-initialization of starter memory.md if absent
-  - Automatic Aider RepoMap injection on SessionStart (Tree-sitter + PageRank
-    or zero-dependency stdlib fallback via ~/.claude/lclaude_repomap/repomap_runner.py)
+  - Unified `.lmclaude/` workspace & SessionStart context injection via `context_builder.py`
+    (`.lmclaude/CLAUDE.md`, `git log`, open `TODO.md` tasks, capped tail of `memory.md`,
+     full `errors.md`, and Aider RepoMap / stdlib fallback)
   - Context (GET /slots) and timer triggers with live reasoning cap (POST /v1/reasoning)
-  - STAGE_DONE / ALL_DONE detection and Stop guard
+  - Order-independent STAGE_DONE / ALL_DONE detection (allows follow-up updates to
+    TODO.md / errors.md even if memory.md is written first) and Stop guard
 """
 
 from __future__ import annotations
@@ -15,12 +16,20 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from context_builder import (  # noqa: E402
+    build_session_context,
+    resolve_workspace_files,
+)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -38,34 +47,17 @@ MIN_CTX_LEFT = max(1000, _env_int("LCYCLE_MIN_CTX_LEFT", 20000))
 WRAP_EFFORT = os.environ.get("LCYCLE_WRAP_EFFORT", "low").strip() or "low"
 WRAP_BUDGET = max(256, _env_int("LCYCLE_WRAP_BUDGET", 2000))
 
-REPOMAP_PY = os.environ.get("LCLAUDE_REPOMAP_PY", "").strip() or sys.executable
-REPOMAP_SCRIPT = os.environ.get("LCLAUDE_REPOMAP_SCRIPT", "").strip() or str(
-    Path.home() / ".claude" / "lclaude_repomap" / "repomap_runner.py"
+CLAUDE_HOME = Path(os.environ.get("LMCLAUDE_HOME") or _SCRIPT_DIR)
+STATE_DIR = Path(
+    os.environ.get("LCYCLE_STATE_DIR") or (CLAUDE_HOME / "cycle_state")
 )
-REPOMAP_TOKENS = max(0, _env_int("LCLAUDE_REPOMAP_TOKENS", 1400))
-REPOMAP_CACHE = os.environ.get("LCLAUDE_REPOMAP_CACHE", "").strip()
-
-STATE_DIR = Path(os.environ.get("LCYCLE_STATE_DIR") or (Path.home() / ".claude" / "cycle_state"))
 STATE_DIR.mkdir(parents=True, exist_ok=True)
 TIMER_FILE = STATE_DIR / "timer.json"
 CYCLE_DONE = STATE_DIR / ".cycle_done"
 ALL_DONE = STATE_DIR / ".all_done"
 REPOMAP_STATS_FILE = STATE_DIR / "repomap_stats.jsonl"
 
-STARTER_MEMORY_TEMPLATE = """# Память проекта (lclaude)
-
-## Что сделано
-- (пока нет завершённых этапов)
-
-## На чём остановился
-- Старт проекта.
-
-## Важные нюансы
-- (фиксируй здесь ключевые особенности среды, команды тестов и архитектурные решения)
-
-## Куда двигаться дальше
-1. Выполнить первый незавершённый этап из SPEC.md / задачи.
-"""
+MAX_PENDING_META_OPS = 5
 
 
 def _headers() -> dict[str, str]:
@@ -108,9 +100,16 @@ def _get_context_usage() -> tuple[int, int]:
             used = int(s.get("ctx_used") or 0)
             if used == 0:
                 used = int(s.get("prompt_tokens") or 0) + int(s.get("generated") or 0)
-            if used >= best_used:
-                best_used = used
+            if used == 0:
+                used = int(s.get("n_past") or s.get("n_decoded") or 0)
+            if used == 0 and isinstance(s.get("next_token"), list) and s["next_token"]:
+                nt = s["next_token"][0]
+                if isinstance(nt, dict):
+                    used = int(nt.get("n_decoded") or 0)
+            if n_ctx > best_nctx:
                 best_nctx = n_ctx
+            if used > best_used:
+                best_used = used
         return best_used, best_nctx
     except Exception:
         return 0, 0
@@ -122,7 +121,17 @@ def _load_state() -> dict[str, Any]:
             return json.loads(TIMER_FILE.read_text(encoding="utf-8"))
         except Exception:
             pass
-    return {"start": time.time(), "wrap_triggered": False, "stop_nudged": False, "reason": None}
+    return {
+        "start": time.time(),
+        "last_tool": time.time(),
+        "tool_calls": 0,
+        "baseline_ctx": 0,
+        "wrap_triggered": False,
+        "stop_nudged": False,
+        "reason": None,
+        "pending_done": None,
+        "pending_meta_ops": 0,
+    }
 
 
 def _save_state(data: dict[str, Any]) -> None:
@@ -130,7 +139,7 @@ def _save_state(data: dict[str, Any]) -> None:
 
 
 def _project_root(payload: dict[str, Any]) -> Path:
-    env_proj = os.environ.get("LCLAUDE_PROJECT_DIR", "").strip()
+    env_proj = os.environ.get("LMCLAUDE_PROJECT_DIR", "").strip()
     if env_proj:
         return Path(env_proj)
     cwd = payload.get("cwd")
@@ -139,73 +148,82 @@ def _project_root(payload: dict[str, Any]) -> Path:
     return Path.cwd()
 
 
-def _memory_path(payload: dict[str, Any]) -> Path:
-    env_mem = os.environ.get("LCYCLE_MEMORY_FILE", "").strip()
-    if env_mem:
-        return Path(env_mem)
-    return _project_root(payload) / "memory.md"
-
-
-def _ensure_memory_initialized(mem_path: Path) -> bool:
-    if mem_path.is_file():
-        return False
+def _rel_display(path: Path, project_root: Path) -> str:
     try:
-        mem_path.parent.mkdir(parents=True, exist_ok=True)
-        mem_path.write_text(STARTER_MEMORY_TEMPLATE, encoding="utf-8")
-        return True
+        return path.resolve().relative_to(project_root.resolve()).as_posix()
     except Exception:
-        return False
+        return path.name
 
 
-def _generate_repomap(project_root: Path, mem_path: Path) -> str:
-    if REPOMAP_TOKENS <= 0 or not REPOMAP_PY or not Path(REPOMAP_PY).is_file():
-        return ""
-    if not Path(REPOMAP_SCRIPT).is_file():
-        return ""
-    cmd = [
-        REPOMAP_PY,
-        REPOMAP_SCRIPT,
-        "--root",
-        str(project_root),
-        "--tokens",
-        str(REPOMAP_TOKENS),
-        "--memory",
-        str(mem_path),
-        "--stats-file",
-        str(REPOMAP_STATS_FILE),
-    ]
-    spec_path = project_root / "SPEC.md"
-    if spec_path.is_file():
-        cmd.extend(["--spec", str(spec_path)])
-    if REPOMAP_CACHE:
-        cmd.extend(["--cache-dir", REPOMAP_CACHE])
-    try:
-        res = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-        )
-        if res.returncode == 0:
-            return (res.stdout or "").strip()
-    except Exception:
-        pass
-    return ""
-
-
-def _is_memory_write(tool_name: str, payload: dict[str, Any], mem_path: Path) -> bool:
-    if tool_name not in ("Write", "Edit"):
-        return False
+def _resolve_tool_path(payload: dict[str, Any], proj_root: Path) -> Path | None:
     tool_input = payload.get("tool_input") or {}
     target = str(tool_input.get("file_path") or tool_input.get("path") or "").strip()
     if not target:
-        return False
+        return None
+    p = Path(target)
+    if not p.is_absolute():
+        p = proj_root / p
     try:
-        return Path(target).name.lower() == mem_path.name.lower()
+        return p.resolve()
     except Exception:
-        return target.lower().endswith("memory.md")
+        return p
+
+
+def _norm_path(p: Path) -> str:
+    try:
+        return str(p.resolve()).lower()
+    except Exception:
+        return str(p).lower()
+
+
+def _allowed_memory_paths(proj_root: Path, mem_path: Path) -> set[str]:
+    return {
+        _norm_path(mem_path),
+        _norm_path(proj_root / ".lmclaude" / "memory.md"),
+        _norm_path(proj_root / "memory.md"),
+    }
+
+
+def _allowed_workspace_meta_paths(proj_root: Path, ws: Any) -> set[str]:
+    cands = [
+        ws.memory_md,
+        ws.todo_md,
+        ws.errors_md,
+        ws.claude_md,
+        proj_root / ".claude" / "CLAUDE.md",
+    ]
+    for name in ("memory.md", "TODO.md", "errors.md", "CLAUDE.md"):
+        cands.append(proj_root / ".lmclaude" / name)
+        cands.append(proj_root / name)
+    return {_norm_path(c) for c in cands}
+
+
+def _is_memory_write(
+    tool_name: str, payload: dict[str, Any], proj_root: Path, mem_path: Path
+) -> bool:
+    if tool_name not in ("Write", "Edit"):
+        return False
+    resolved = _resolve_tool_path(payload, proj_root)
+    if resolved is None:
+        return False
+    return _norm_path(resolved) in _allowed_memory_paths(proj_root, mem_path)
+
+
+def _is_workspace_meta_op(
+    tool_name: str, payload: dict[str, Any], proj_root: Path, ws: Any
+) -> bool:
+    if tool_name not in ("Write", "Edit", "Read"):
+        return False
+    resolved = _resolve_tool_path(payload, proj_root)
+    if resolved is None:
+        return False
+    return _norm_path(resolved) in _allowed_workspace_meta_paths(proj_root, ws)
+
+
+def _finalize_cycle_flags(pending_done: str) -> None:
+    if pending_done == "all_done":
+        ALL_DONE.write_text("all_done\n", encoding="utf-8")
+    CYCLE_DONE.write_text(f"{pending_done}\n", encoding="utf-8")
 
 
 def _has_all_done_marker(mem_path: Path) -> bool:
@@ -230,11 +248,19 @@ def _has_stage_done_marker(mem_path: Path) -> bool:
 
 def main() -> int:
     raw = sys.stdin.read().lstrip("\ufeff").strip()
-    payload = json.loads(raw) if raw else {}
+    try:
+        payload = json.loads(raw) if raw else {}
+    except Exception:
+        payload = {}
+
     event = str(payload.get("hook_event_name") or "")
     tool_name = str(payload.get("tool_name") or "")
     proj_root = _project_root(payload)
-    mem_path = _memory_path(payload)
+    ws = resolve_workspace_files(proj_root)
+    mem_path = ws.memory_md
+    mem_rel = _rel_display(mem_path, proj_root)
+    err_rel = _rel_display(ws.errors_md, proj_root)
+    todo_rel = _rel_display(ws.todo_md, proj_root)
     now = time.time()
 
     if event == "SessionStart":
@@ -247,6 +273,8 @@ def main() -> int:
             "wrap_triggered": False,
             "stop_nudged": False,
             "reason": None,
+            "pending_done": None,
+            "pending_meta_ops": 0,
         })
         for flag in (CYCLE_DONE, ALL_DONE):
             try:
@@ -255,46 +283,20 @@ def main() -> int:
                 pass
         _post_reasoning({"reset": True})
 
-        _ensure_memory_initialized(mem_path)
-
-        context_parts: list[str] = []
-        if mem_path.is_file():
-            try:
-                raw_mem = mem_path.read_text(encoding="utf-8", errors="replace")
-                cleaned_mem = re.sub(
-                    r"(?m)^\s*(?:STATUS:\s*STAGE_DONE|\[STAGE_DONE\])\s*\r?\n?", "", raw_mem
-                )
-                if cleaned_mem != raw_mem:
-                    mem_path.write_text(cleaned_mem, encoding="utf-8")
-                content = cleaned_mem.strip()
-                if content:
-                    context_parts.append(
-                        "Контекст состояния проекта из файла memory.md:\n\n"
-                        f"{content}"
-                    )
-            except Exception:
-                pass
-
-        repo_map = _generate_repomap(proj_root, mem_path)
-        if repo_map:
-            context_parts.append(
-                "Актуальная карта репозитория (Aider RepoMap — файлы, классы и сигнатуры; "
-                "используй её сразу, не сканируй проект с нуля через Glob/Read без необходимости):\n\n"
-                f"```text\n{repo_map}\n```"
-            )
-
-        if context_parts:
-            context_parts.append(
-                "Продолжай работу с пункта «Куда двигаться дальше». "
-                "После завершения текущего этапа обнови memory.md и добавь `STATUS: STAGE_DONE` "
-                "(или `STATUS: ALL_DONE`, если вся задача полностью выполнена)."
-            )
+        context, _ = build_session_context(
+            proj_root,
+            claude_home=CLAUDE_HOME,
+            cycle_mode=True,
+            stats_file=str(REPOMAP_STATS_FILE),
+        )
+        if context:
             out = {
                 "hookSpecificOutput": {
                     "hookEventName": "SessionStart",
-                    "additionalContext": "\n\n---\n\n".join(context_parts),
+                    "additionalContext": context,
                 }
             }
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
             print(json.dumps(out, ensure_ascii=False))
         return 0
 
@@ -302,16 +304,21 @@ def main() -> int:
         if CYCLE_DONE.exists():
             return 0
         state = _load_state()
+        pending = state.get("pending_done")
+        if pending:
+            _finalize_cycle_flags(str(pending))
+            return 0
         if state.get("wrap_triggered") and not state.get("stop_nudged"):
             state["stop_nudged"] = True
             _save_state(state)
             out = {
                 "decision": "block",
                 "reason": (
-                    "Перед завершением цикла обязательно запиши краткие итоги сессии в memory.md "
-                    "(1. Что сделано, 2. На чём остановился, 3. Куда двигаться дальше), затем заверши ответ."
+                    f"Перед завершением цикла обязательно перезапиши краткую передачу смены в `{mem_rel}` "
+                    "(1. Что сделано, 2. Что недоделано и в каком состоянии, 3. Следующий шаг), затем заверши ответ."
                 ),
             }
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
             print(json.dumps(out, ensure_ascii=False))
         return 0
 
@@ -327,24 +334,66 @@ def main() -> int:
         out = {
             "decision": "block",
             "reason": (
-                "Прогресс сессии уже сохранён в memory.md (флаг .cycle_done). "
+                f"Прогресс сессии уже сохранён в `{mem_rel}` (флаг .cycle_done). "
                 "Немедленно заверши ответ без вызова инструментов — запускается новый цикл."
             ),
         }
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         print(json.dumps(out, ensure_ascii=False))
         return 0
 
-    if _is_memory_write(tool_name, payload, mem_path):
-        if _has_all_done_marker(mem_path):
-            ALL_DONE.write_text("all_done\n", encoding="utf-8")
-            CYCLE_DONE.write_text("all_done\n", encoding="utf-8")
+    if _is_memory_write(tool_name, payload, proj_root, mem_path):
+        written_path = _resolve_tool_path(payload, proj_root)
+        check_path = written_path if written_path and written_path.is_file() else mem_path
+
+        new_pending: str | None = None
+        if _has_all_done_marker(check_path):
+            new_pending = "all_done"
+        elif _has_stage_done_marker(check_path):
+            new_pending = "stage_done"
+        elif state.get("wrap_triggered"):
+            new_pending = str(state.get("reason") or "wrap")
+
+        if new_pending is not None:
+            already_pending = bool(state.get("pending_done"))
+            if state.get("pending_done") != "all_done":
+                state["pending_done"] = new_pending
+            if already_pending:
+                meta_ops = int(state.get("pending_meta_ops", 0)) + 1
+                state["pending_meta_ops"] = meta_ops
+                _save_state(state)
+                if meta_ops > MAX_PENDING_META_OPS:
+                    _finalize_cycle_flags(str(state["pending_done"]))
+                    out = {
+                        "decision": "block",
+                        "reason": (
+                            f"Прогресс цикла уже сохранён в `{mem_rel}` (завершение зафиксировано). "
+                            "Немедленно заверши ответ без вызова инструментов — запускается новый цикл."
+                        ),
+                    }
+                    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+                    print(json.dumps(out, ensure_ascii=False))
+                return 0
+            _save_state(state)
+        return 0
+
+    pending = state.get("pending_done")
+    if pending:
+        meta_ops = int(state.get("pending_meta_ops", 0))
+        if _is_workspace_meta_op(tool_name, payload, proj_root, ws) and meta_ops < MAX_PENDING_META_OPS:
+            state["pending_meta_ops"] = meta_ops + 1
+            _save_state(state)
             return 0
-        if _has_stage_done_marker(mem_path):
-            CYCLE_DONE.write_text("stage_done\n", encoding="utf-8")
-            return 0
-        if state.get("wrap_triggered"):
-            CYCLE_DONE.write_text(str(state.get("reason") or "wrap") + "\n", encoding="utf-8")
-            return 0
+        _finalize_cycle_flags(str(pending))
+        out = {
+            "decision": "block",
+            "reason": (
+                f"Прогресс цикла уже сохранён в `{mem_rel}` (завершение зафиксировано). "
+                "Не начинай новых действий по коду — немедленно заверши ответ без вызова инструментов, запускается новый цикл."
+            ),
+        }
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        print(json.dumps(out, ensure_ascii=False))
         return 0
 
     if state.get("wrap_triggered"):
@@ -399,13 +448,15 @@ def main() -> int:
                     f"ВНИМАНИЕ — ЗАВЕРШЕНИЕ ЦИКЛА ({trigger_detail}). "
                     f"{switch_note} "
                     "Больше НЕ начинай новых действий и не вызывай других инструментов. "
-                    f"Сразу кратко запиши итоги этой сессии в {mem_path.name}: "
-                    "1) Что сделано, 2) На чём остановился, 3) Куда двигаться дальше "
-                    "(если вся задача полностью завершена, добавь ОТДЕЛЬНОЙ строкой `STATUS: ALL_DONE`; не пиши эту фразу внутри планов на будущее). "
-                    "После записи memory.md НЕМЕДЛЕННО заверши ответ — откроется новая чистая сессия."
+                    f"Сразу обнови `{todo_rel}` (и при важных граблях кратко допиши их в `{err_rel}`), "
+                    f"затем ПЕРЕЗАПИШИ передачу смены в `{mem_rel}` (<= 40-50 строк): "
+                    "1) Что сделано в этой смене и как, 2) Что недоделано и в каком состоянии, 3) Следующий шаг "
+                    "(если вся задача полностью завершена, добавь ОТДЕЛЬНОЙ строкой `STATUS: ALL_DONE`). "
+                    f"После сохранения памяти НЕМЕДЛЕННО заверши ответ — откроется новая чистая сессия."
                 ),
             }
         }
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         print(json.dumps(out, ensure_ascii=False))
     return 0
 
